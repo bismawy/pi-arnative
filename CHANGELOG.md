@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Delay Progress box auto-collapse until the full agent run finishes and cache settled transcript prefixes during active turns.** Kept the Progress box open across inter-tool gaps while an agent turn is active, collapsing it 3 seconds after `agent_end` instead of bouncing open and closed after every tool call. Added a settled-prefix and last-frame cache to `render-cache.ts` so spinner ticks and streaming updates reuse the settled transcript array without rebuilding tens of thousands of lines per frame (`lib/features/progress-group.ts`, `lib/features/render-cache.ts`, `test/progress-group.test.ts`, `test/render-cache.test.ts`).
+
 ## [0.18.0] - 2026-11-28
 
 ### Added

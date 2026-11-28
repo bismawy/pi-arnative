@@ -26,6 +26,7 @@ import {
 	setRenderCache,
 } from "../lib/features/render-cache.ts";
 import {
+	__test,
 	activeToolLayout,
 	buildPhases,
 	classifyTool,
@@ -733,5 +734,62 @@ test("keeps assistant text messages outside progress box while wrapping long sub
 		assert.ok(plain.some((l) => l.includes("[hide]")), "sub-tool switched to [hide]");
 		assert.ok(plain.some((l) => l.includes("test/progress-group.test.ts")), "opened sub-tool wraps full command");
 		for (const l of lines) assert.ok(visibleWidth(l) <= width, `opened tool line overflows ${width}: ${stripAnsi(l)}`);
+	});
+});
+
+test("stays open across inter-tool gaps during an active agent run and auto-collapses after the post-agent_end delay", async () => {
+	await withEnvAsync(async () => {
+		assert.equal(__test.DEFAULT_AUTO_COLLAPSE_DELAY_MS, 3000);
+		__test.setAutoCollapseDelayMs(40);
+		try {
+			let repaints = 0;
+			const chat = new Container();
+			const t1 = makeTool("read", "delay-1", { path: "src/a.ts" });
+			(t1 as unknown as { ui: { requestRender: () => void } }).ui = {
+				requestRender: () => {
+					repaints += 1;
+				},
+			};
+			chat.addChild(t1);
+			attachChatContainer(chat);
+
+			__test.onProgressAgentStart();
+
+			// Tool 1 running -> box is open.
+			let plain = chat.render(88).map(stripAnsi);
+			assert.ok(plain.some((l) => l.includes("[hide]")), "box opens while tool 1 is running");
+
+			// Tool 1 finishes, agent still active (inter-tool gap) -> box MUST stay open.
+			t1.updateResult({ content: [{ type: "text", text: "ok 1" }], isError: false, durationMs: 20 } as never, false);
+			plain = chat.render(88).map(stripAnsi);
+			assert.ok(plain.some((l) => l.includes("[hide]")), "box stays open in inter-tool gap before agent_end");
+			assert.ok(!plain.some((l) => l.includes("╭─ Progress ·") && l.includes("[show]")), "header does not thrash to [show] mid-run");
+
+			// Tool 2 runs and finishes -> still open.
+			const t2 = makeTool("bash", "delay-2", { command: "echo hi" });
+			chat.addChild(t2);
+			chat.render(88);
+			t2.updateResult({ content: [{ type: "text", text: "hi" }], isError: false, durationMs: 30 } as never, false);
+			plain = chat.render(88).map(stripAnsi);
+			assert.ok(plain.some((l) => l.includes("[hide]")), "box stays open after tool 2 finishes while agent still active");
+
+			// agent_end schedules delayed collapse -> still open immediately after agent_end.
+			const repaintsBeforeEnd = repaints;
+			__test.onProgressAgentEnd();
+			plain = chat.render(88).map(stripAnsi);
+			assert.ok(plain.some((l) => l.includes("[hide]")), "box stays open during post-agent_end delay");
+
+			// After delay elapses -> auto-collapses once and requests repaint.
+			await new Promise((r) => setTimeout(r, 70));
+			assert.ok(repaints > repaintsBeforeEnd, "auto-collapse timer requested a repaint");
+			plain = chat.render(88).map(stripAnsi);
+			assert.ok(
+				plain.some((l) => l.includes("╭─ Progress ·") && l.includes("[show]")),
+				"box auto-collapses after post-agent_end delay",
+			);
+		} finally {
+			__test.onProgressSessionReset();
+			__test.setAutoCollapseDelayMs(__test.DEFAULT_AUTO_COLLAPSE_DELAY_MS);
+		}
 	});
 });

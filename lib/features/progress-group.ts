@@ -11,6 +11,7 @@ import {
 	AssistantMessageComponent,
 	InteractiveMode,
 	ToolExecutionComponent,
+	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { getActiveTheme, softOf, stripAnsi } from "../ansi.ts";
@@ -88,8 +89,10 @@ export interface TurnBoxState {
 	phaseOverrides: Map<number, boolean>;
 	/** Explicit user overrides for nested tool detail previews. */
 	detailOpen: WeakMap<object, boolean>;
-	/** Explicit user override for whole-box open/collapsed state; undefined auto-opens while running and collapses when finished. */
+	/** Explicit user override for whole-box open/collapsed state; undefined auto-opens while running and collapses after agent_end delay. */
 	boxExpanded?: boolean;
+	/** Holds the box open across inter-tool gaps until the whole agent run ends and its auto-collapse delay elapses. */
+	autoHoldOpen?: boolean;
 	/** Header [expand all] / [collapse all] override. */
 	allOverride?: boolean;
 	/** Manual viewport scroll offset into logical body lines; null/undefined auto-anchors. */
@@ -769,6 +772,7 @@ export class TurnProgressBoxComponent {
 		spin: string;
 		interactionVersion: number;
 		scrollOffset: number | null | undefined;
+		autoHoldOpen: boolean;
 		itemsSig: number;
 		lines: string[];
 	} | null = null;
@@ -809,6 +813,38 @@ export class TurnProgressBoxComponent {
 	update(items: (AssistantLike | ToolLike)[], requestRender?: () => void): void {
 		this.items = items;
 		if (requestRender) this.requestRender = requestRender;
+		if (agentTurnActive && this.hasRunningTool()) {
+			this.state.autoHoldOpen = true;
+			liveRunBoxes.add(this);
+			cancelAutoCollapse(this);
+		}
+	}
+
+	private hasRunningTool(): boolean {
+		for (const item of this.items) {
+			if (isToolComponent(item) && !item.hideComponent && (item.isPartial || !item.result)) return true;
+		}
+		return false;
+	}
+
+	scheduleAutoCollapse(delayMs: number): void {
+		cancelAutoCollapse(this);
+		if (this.state.boxExpanded !== undefined || !this.state.autoHoldOpen) return;
+		const finish = () => {
+			pendingCollapseTimers.delete(this);
+			if (agentTurnActive && this.hasRunningTool()) return;
+			this.state.autoHoldOpen = false;
+			if (this.state.boxExpanded === undefined) {
+				this.bumpAndRequestRender();
+			}
+		};
+		if (delayMs <= 0) {
+			finish();
+			return;
+		}
+		const timer = setTimeout(finish, delayMs);
+		timer.unref?.();
+		pendingCollapseTimers.set(this, timer);
 	}
 
 	getItems(): readonly (AssistantLike | ToolLike)[] {
@@ -916,6 +952,7 @@ export class TurnProgressBoxComponent {
 		const maxBody = expandedBoxBodyLimit();
 		const spin = spinIcon();
 		const itemsSig = this.computeItemsSig();
+		const autoHoldOpen = Boolean(this.state.autoHoldOpen);
 		const fc = this.frameCache;
 		if (
 			fc &&
@@ -925,6 +962,7 @@ export class TurnProgressBoxComponent {
 			fc.spin === spin &&
 			fc.interactionVersion === this.state.interactionVersion &&
 			fc.scrollOffset === this.state.scrollOffset &&
+			fc.autoHoldOpen === autoHoldOpen &&
 			fc.itemsSig === itemsSig
 		) {
 			return fc.lines;
@@ -949,9 +987,14 @@ export class TurnProgressBoxComponent {
 			if (p.running) anyRunning = true;
 		}
 
+		if (anyRunning && agentTurnActive) {
+			this.state.autoHoldOpen = true;
+			liveRunBoxes.add(this);
+			cancelAutoCollapse(this);
+		}
 		const expandedFlags = phases.map((p, i) => this.isPhaseExpanded(p, i));
 		const allExpanded = expandedFlags.every(Boolean);
-		const boxExpanded = this.state.boxExpanded ?? anyRunning;
+		const boxExpanded = this.state.boxExpanded ?? (anyRunning || Boolean(this.state.autoHoldOpen));
 
 		const stepCount = `${totalTools} ${totalTools === 1 ? "step" : "steps"}`;
 		const headerMeta = [
@@ -993,6 +1036,7 @@ export class TurnProgressBoxComponent {
 				spin,
 				interactionVersion: this.state.interactionVersion,
 				scrollOffset: this.state.scrollOffset,
+				autoHoldOpen: Boolean(this.state.autoHoldOpen),
 				itemsSig,
 				lines,
 			};
@@ -1252,6 +1296,7 @@ export class TurnProgressBoxComponent {
 			spin,
 			interactionVersion: this.state.interactionVersion,
 			scrollOffset: this.state.scrollOffset,
+			autoHoldOpen: Boolean(this.state.autoHoldOpen),
 			itemsSig,
 			lines,
 		};
@@ -1365,6 +1410,9 @@ export class TurnProgressBoxComponent {
 			if (onHeaderBoxToggle) {
 				const nextBox = !hit.boxExpanded;
 				this.state.boxExpanded = nextBox;
+				this.state.autoHoldOpen = false;
+				liveRunBoxes.delete(this);
+				cancelAutoCollapse(this);
 				if (!nextBox) {
 					this.state.scrollOffset = null;
 					for (const item of this.items) {
@@ -1395,6 +1443,9 @@ export class TurnProgressBoxComponent {
 		if (event.type === "click" && event.button === "left" && (event.clickCount ?? 1) === 1) {
 			if (!hit.boxExpanded && hit.summaryRow === event.y) {
 				this.state.boxExpanded = true;
+				this.state.autoHoldOpen = false;
+				liveRunBoxes.delete(this);
+				cancelAutoCollapse(this);
 				this.bumpAndRequestRender();
 				return { handled: true, render: true };
 			}
@@ -1417,6 +1468,59 @@ export class TurnProgressBoxComponent {
 // component instances stay module-local so /reload always runs the freshly loaded class.
 const PROGRESS_STATES_KEY = Symbol.for("pi-arnative.progressGroupStates");
 const moduleBoxes = new WeakMap<object, TurnProgressBoxComponent>();
+
+const DEFAULT_AUTO_COLLAPSE_DELAY_MS = 3000;
+let autoCollapseDelayMs = DEFAULT_AUTO_COLLAPSE_DELAY_MS;
+let agentTurnActive = false;
+const liveRunBoxes = new Set<TurnProgressBoxComponent>();
+const pendingCollapseTimers = new Map<TurnProgressBoxComponent, ReturnType<typeof setTimeout>>();
+
+function cancelAutoCollapse(box: TurnProgressBoxComponent): void {
+	const timer = pendingCollapseTimers.get(box);
+	if (timer) {
+		clearTimeout(timer);
+		pendingCollapseTimers.delete(box);
+	}
+}
+
+function clearAllAutoCollapseTimers(): void {
+	for (const timer of pendingCollapseTimers.values()) clearTimeout(timer);
+	pendingCollapseTimers.clear();
+	liveRunBoxes.clear();
+}
+
+export function onProgressAgentStart(): void {
+	agentTurnActive = true;
+}
+
+export function onProgressAgentEnd(): void {
+	agentTurnActive = false;
+	const boxes = [...liveRunBoxes];
+	liveRunBoxes.clear();
+	for (const box of boxes) {
+		box.scheduleAutoCollapse(autoCollapseDelayMs);
+	}
+}
+
+export function onProgressSessionReset(): void {
+	agentTurnActive = false;
+	clearAllAutoCollapseTimers();
+}
+
+export function registerProgressGroupLifecycle(pi: ExtensionAPI): void {
+	pi.on("agent_start", async () => {
+		onProgressAgentStart();
+	});
+	pi.on("agent_end", async () => {
+		onProgressAgentEnd();
+	});
+	pi.on("session_start", async () => {
+		onProgressSessionReset();
+	});
+	pi.on("session_shutdown", async () => {
+		onProgressSessionReset();
+	});
+}
 
 function getProgressStates(): WeakMap<object, TurnBoxState> {
 	const g = globalThis as Record<symbol, WeakMap<object, TurnBoxState> | undefined>;
@@ -1458,6 +1562,7 @@ export function syncProgressBoxesExpanded(children: readonly unknown[], expanded
 		state.phaseOverrides.clear();
 		state.detailOpen = new WeakMap();
 		state.boxExpanded = expanded;
+		state.autoHoldOpen = false;
 		state.allOverride = expanded;
 		state.scrollOffset = expanded ? 0 : null;
 		state.interactionVersion += 1;
@@ -1551,7 +1656,14 @@ export const __test = {
 	COLLAPSE_ALL_LABEL,
 	SHOW_LABEL,
 	HIDE_LABEL,
+	DEFAULT_AUTO_COLLAPSE_DELAY_MS,
 	extractNarration,
 	countDiffStats,
 	heuristicPhaseTitle,
+	onProgressAgentStart,
+	onProgressAgentEnd,
+	onProgressSessionReset,
+	setAutoCollapseDelayMs(ms: number) {
+		autoCollapseDelayMs = ms;
+	},
 };
