@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-11-28
+
 ### Added
 - **ADE grouped tool progress box (`Tool layout: Grouped`).** Groups each turn's tool calls and intermediate narration into one chronological phase accordion while keeping the final assistant reply below it. Clicking a phase row toggles its steps, clicking `[show]` opens the full tool output or diff inside the box, tall turns scroll inside the frame with `↑`/`↓ N more` border controls, and `/arnative` → `Display` → `Tool layout` switches live between `Grouped` and `Classic` (`lib/features/progress-group.ts`, `lib/features/render-cache.ts`, `lib/features/arnative.ts`, `lib/features/tools.ts`, `lib/preset-store.ts`, `test/progress-group.test.ts`).
 
