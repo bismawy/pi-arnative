@@ -186,12 +186,19 @@ function resHead(theme: Theme): string {
 }
 
 /** Rows a block of text takes once painted at `width`, blank lines dropped: one long JSON
- *  string is a single newline but twenty-five rows on screen. */
-const drawnRows = (text: string, width: number): number =>
-	text
-		.split("\n")
-		.filter((l) => l.trim())
-		.reduce((n, l) => n + Math.max(1, Math.ceil(visibleWidth(l) / Math.max(1, width))), 0);
+ *  string is a single newline but twenty-five rows on screen. Early-exits when `limit` is hit. */
+const drawnRows = (text: string, width: number, limit = Number.POSITIVE_INFINITY): number => {
+	const w = Math.max(1, width);
+	let n = 0;
+	for (const l of text.split("\n")) {
+		if (!l.trim()) continue;
+		// Fast path: if raw length already exceeds limit * w (ASCII), avoid visibleWidth on huge blobs.
+		if (l.length > w * 2 && limit <= 2) return limit;
+		n += Math.max(1, Math.ceil(visibleWidth(l) / w));
+		if (n >= limit) return n;
+	}
+	return n;
+};
 
 /** A summary is one row by definition: a single-line JSON payload of 40k chars would
  *  otherwise wrap into a full screen and the box would look expanded while folded. */
@@ -261,14 +268,45 @@ export function toolSummary(name: string, text: string, args?: ToolArgs): string
 export const HINT_EXPAND = "[show]";
 export const HINT_COLLAPSE = "[hide]";
 
+const FULL_TEXT_MARKDOWN_MAX_BYTES = 32_768;
+const FULL_TEXT_MARKDOWN_MAX_LINE = 4_096;
+
+function exceedsMarkdownBudget(text: string): boolean {
+	if (text.length > FULL_TEXT_MARKDOWN_MAX_BYTES) return true;
+	let start = 0;
+	while (start < text.length) {
+		const nl = text.indexOf("\n", start);
+		const end = nl === -1 ? text.length : nl;
+		if (end - start > FULL_TEXT_MARKDOWN_MAX_LINE) return true;
+		if (nl === -1) break;
+		start = nl + 1;
+	}
+	return false;
+}
+
 // Expanded detail: themed markdown (same layout as a normal pi message — code
-// blocks, lists, colors) instead of a plain dim dump.
+// blocks, lists, colors) instead of a plain dim dump. Oversized blobs (e.g. 200 KB
+// single-line JSON) bypass the full Markdown parser to avoid 500ms+ main-thread stalls.
 export const fullText = (r: TResult, _th: Theme, width = 0): string[] => {
 	const text = textOf(r);
 	if (!text) return [];
 	if (!width) return text.split("\n").map((l) => _th.fg("dim", l));
+	const w = Math.max(8, width);
+	if (exceedsMarkdownBudget(text)) {
+		const out: string[] = [];
+		for (const line of text.split("\n")) {
+			if (line.length <= w) {
+				out.push(_th.fg("dim", line));
+			} else {
+				for (let i = 0; i < line.length; i += w) {
+					out.push(_th.fg("dim", line.slice(i, i + w)));
+				}
+			}
+		}
+		return out;
+	}
 	try {
-		return new Markdown(text, 0, 0, getMarkdownTheme()).render(Math.max(8, width));
+		return new Markdown(text, 0, 0, getMarkdownTheme()).render(w);
 	} catch {
 		return text.split("\n").map((l) => _th.fg("dim", l));
 	}
@@ -962,7 +1000,7 @@ function minimal(
 				// Anything the collapsed summary hides gets the standard hint; without it a
 				// two-line box (edit: `+1 / -1`) looks complete while the diff sits behind it.
 				const hasDetail =
-					drawnRows(text, inner) > 1 || Boolean((result.details as { diff?: string } | undefined)?.diff);
+					drawnRows(text, inner, 2) > 1 || Boolean((result.details as { diff?: string } | undefined)?.diff);
 				const label = hasDetail ? (expanded ? HINT_COLLAPSE : HINT_EXPAND) : "";
 				const rows = titleRow(
 					theme,

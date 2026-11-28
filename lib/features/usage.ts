@@ -750,6 +750,13 @@ export function exportProm(now: number, path: string = promFilePath()): boolean 
 }
 
 export default function (pi: ExtensionAPI) {
+	let exportTimer: ReturnType<typeof setTimeout> | null = null;
+	const cancelDeferredExport = (): void => {
+		if (exportTimer) {
+			clearTimeout(exportTimer);
+			exportTimer = null;
+		}
+	};
 	pi.registerCommand("usage", {
 		description: "Arnative token & model usage dashboard",
 		handler: async (_args: string, ctx: ExtensionCommandContext) => {
@@ -758,9 +765,17 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("turn_end", () => {
 		markUsageDirty();
-		exportProm(Date.now());
+		// Defer synchronous disk scan + atomic writes off the turn_end hot path.
+		if (!exportTimer) {
+			exportTimer = setTimeout(() => {
+				exportTimer = null;
+				exportProm(Date.now());
+			}, 0);
+			exportTimer.unref?.();
+		}
 	});
 	pi.on("session_shutdown", () => {
+		cancelDeferredExport();
 		lastExportMs = 0;
 		exportProm(Date.now());
 	});

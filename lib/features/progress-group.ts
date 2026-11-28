@@ -12,13 +12,13 @@ import {
 	InteractiveMode,
 	ToolExecutionComponent,
 } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { getActiveTheme, softOf, stripAnsi } from "../ansi.ts";
 import { boxRow, createHoldRepeat, inSpans, type BoxTheme, type HoldRepeat, type TextSpan } from "../box.ts";
 import { chatboxPrimaryPaint } from "../chatbox.ts";
 import { patchOnce } from "../patch.ts";
 import { TOOL_LAYOUT_KEY, choiceSetting } from "../preset-store.ts";
-import { expandedBoxBodyLimit, fmtMs, getToolTiming, paintScrollEdge, shortPath, smartTitle, spinIcon } from "./tools.ts";
+import { expandedBoxBodyLimit, fmtMs, getToolTiming, paintScrollEdge, shortPath, spinIcon } from "./tools.ts";
 
 export type ToolLayoutMode = "Grouped" | "Classic";
 export const TOOL_LAYOUT_CHOICES: readonly ToolLayoutMode[] = ["Grouped", "Classic"];
@@ -70,6 +70,8 @@ export interface AssistantLike {
 
 export interface ProgressPhase {
 	title: string;
+	/** Additional narration lines after `title`, shown when the phase is expanded. */
+	narrationLines?: string[];
 	explicitTitle: boolean;
 	category: PhaseCategory;
 	tools: ToolLike[];
@@ -86,6 +88,8 @@ export interface TurnBoxState {
 	phaseOverrides: Map<number, boolean>;
 	/** Explicit user overrides for nested tool detail previews. */
 	detailOpen: WeakMap<object, boolean>;
+	/** Explicit user override for whole-box open/collapsed state; undefined auto-opens while running and collapses when finished. */
+	boxExpanded?: boolean;
 	/** Header [expand all] / [collapse all] override. */
 	allOverride?: boolean;
 	/** Manual viewport scroll offset into logical body lines; null/undefined auto-anchors. */
@@ -117,6 +121,9 @@ interface HitDetailRegion {
 interface RenderedHitMap {
 	width: number;
 	maxBody: number;
+	boxExpanded: boolean;
+	summaryRow: number | null;
+	headerBoxToggleSpans: TextSpan[];
 	headerToggleSpans: TextSpan[];
 	scrollUpSpans: TextSpan[];
 	scrollDownSpans: TextSpan[];
@@ -225,6 +232,17 @@ function isIntermediateAssistant(child: unknown): child is AssistantLike {
 	);
 }
 
+function hasAssistantText(assistant: AssistantLike): boolean {
+	const blocks = assistant.lastMessage?.content;
+	if (!Array.isArray(blocks)) return false;
+	return blocks.some((b) => b?.type === "text" && typeof b.text === "string" && b.text.trim().length > 0);
+}
+
+/** True for silent (tool-call / thinking only) intermediate assistant messages that belong inside a progress box. */
+function isSilentIntermediateAssistant(child: unknown): child is AssistantLike {
+	return isIntermediateAssistant(child) && !hasAssistantText(child);
+}
+
 const TEST_TOOL_MARKER = Symbol.for("pi-arnative.testTool");
 const TEST_ASSISTANT_MARKER = Symbol.for("pi-arnative.testAssistant");
 const PROGRESS_BOX_MARKER = Symbol.for("pi-arnative.turnProgressBox");
@@ -235,40 +253,58 @@ export function isProgressBox(child: unknown): child is TurnProgressBoxComponent
 	return Boolean(child && typeof child === "object" && (child as Record<symbol, unknown>)[PROGRESS_BOX_MARKER] === true);
 }
 
-/** Extract a concise single-line phase title from an intermediate assistant message's text content. */
-export function extractNarration(assistant: AssistantLike): string {
+function cleanNarrationLine(line: string): string {
+	return line
+		.replace(/^#{1,6}\s+/, "")
+		.replace(/^[-*•]\s+/, "")
+		.replace(/^\d+\.\s+/, "")
+		.replace(/\*\*(.*?)\*\*/g, "$1")
+		.replace(/`([^`]+)`/g, "$1")
+		.replace(/[:：]\s*$/, "")
+		.trim();
+}
+
+/** Extract all non-empty cleaned narration lines from an intermediate assistant message. */
+function extractNarrationLines(assistant: AssistantLike): string[] {
 	const blocks = assistant.lastMessage?.content;
-	if (!Array.isArray(blocks)) return "";
+	if (!Array.isArray(blocks)) return [];
+	const out: string[] = [];
 	for (const block of blocks) {
 		if (block?.type !== "text" || typeof block.text !== "string") continue;
-		const line = block.text
-			.split(/\r?\n/)
-			.map((l) => l.trim())
-			.find((l) => l.length > 0);
-		if (!line) continue;
-		const cleaned = line
-			.replace(/^#{1,6}\s+/, "")
-			.replace(/^[-*•]\s+/, "")
-			.replace(/^\d+\.\s+/, "")
-			.replace(/\*\*(.*?)\*\*/g, "$1")
-			.replace(/`([^`]+)`/g, "$1")
-			.replace(/[:：]\s*$/, "")
-			.trim();
-		if (cleaned) return cleaned.length > 72 ? `${cleaned.slice(0, 71).trimEnd()}…` : cleaned;
+		for (const raw of block.text.split(/\r?\n/)) {
+			const trimmed = raw.trim();
+			if (!trimmed) continue;
+			const cleaned = cleanNarrationLine(trimmed);
+			if (cleaned) out.push(cleaned);
+		}
 	}
-	return "";
+	return out;
 }
+
+/** Extract a concise single-line phase title from an intermediate assistant message's text content. */
+export function extractNarration(assistant: AssistantLike): string {
+	return extractNarrationLines(assistant)[0] ?? "";
+}
+
+const DIFF_STATS_CACHE = new WeakMap<object, { diff: string | undefined; added: number; removed: number }>();
 
 /** Count added and removed lines in a unified diff string from `edit` tool details. */
 export function countDiffStats(tool: ToolLike): { added: number; removed: number } {
 	const diff = (tool.result?.details as { diff?: unknown } | undefined)?.diff;
-	if (typeof diff !== "string" || !diff) return { added: 0, removed: 0 };
+	const diffStr = typeof diff === "string" && diff ? diff : undefined;
+	const cached = DIFF_STATS_CACHE.get(tool);
+	if (cached && cached.diff === diffStr) return { added: cached.added, removed: cached.removed };
+	if (!diffStr) {
+		DIFF_STATS_CACHE.set(tool, { diff: undefined, added: 0, removed: 0 });
+		return { added: 0, removed: 0 };
+	}
 	let added = 0;
 	let removed = 0;
-	for (const line of diff.split("\n")) {
+	for (const line of diffStr.split("\n")) {
 		if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
 		else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
 	}
+	DIFF_STATS_CACHE.set(tool, { diff: diffStr, added, removed });
 	return { added, removed };
 }
 
@@ -331,6 +367,21 @@ function friendlyToolName(name: string | undefined): string {
 	return n;
 }
 
+function normalizeDir(dir: string): string {
+	return dir.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+/** Collapse whitespace and strip a redundant leading `cd <cwd> && ` prefix. */
+function cleanCommand(cmd: string, cwd?: string): string {
+	const flat = cmd.replace(/\s+/g, " ").trim();
+	if (!flat || !cwd) return flat;
+	const match = flat.match(/^cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*&&\s*(.+)$/);
+	if (!match) return flat;
+	const targetDir = match[1] ?? match[2] ?? match[3] ?? "";
+	if (normalizeDir(targetDir) === normalizeDir(cwd)) return match[4]!.trim();
+	return flat;
+}
+
 function targetLabelOf(tool: ToolLike): string {
 	const name = (tool.toolName ?? "").toLowerCase();
 	const a = tool.args ?? {};
@@ -349,8 +400,8 @@ function targetLabelOf(tool: ToolLike): string {
 		return [pat, scope].filter(Boolean).join(" · ");
 	}
 	if (name === "bash" || name === "powershell") {
-		const cmd = commandOf(tool);
-		return cmd ? smartTitle(cmd, 6) : summaryArgOf(tool);
+		const cmd = cleanCommand(commandOf(tool), tool.cwd);
+		return cmd || summaryArgOf(tool);
 	}
 	if (name === "codemode" || name === "mcpscript") {
 		const sum = summaryArgOf(tool);
@@ -359,7 +410,7 @@ function targetLabelOf(tool: ToolLike): string {
 			.split(/\r?\n/)
 			.map((l) => l.trim())
 			.find((l) => l && !l.startsWith("//"));
-		return first ? smartTitle(first, 6) : "script";
+		return first ? first.replace(/\s+/g, " ").trim() : "script";
 	}
 	if (name === "web_search") {
 		const q = typeof a.query === "string" ? a.query : Array.isArray(a.queries) ? String(a.queries[0] ?? "") : "";
@@ -384,12 +435,12 @@ function heuristicPhaseTitle(category: PhaseCategory, tools: readonly ToolLike[]
 
 	if (category === "explore") {
 		if (names.every((n) => n === "web_search" || n === "fetch_content" || n === "get_search_content" || n === "source_check")) {
-			const firstQ = targetLabelOf(tools[0]!);
-			return firstQ ? `Researched ${smartTitle(firstQ, 5)}` : "Researched web sources";
+			const firstQ = targetLabelOf(tools[0]!).replace(/\s+/g, " ").trim();
+			return firstQ ? `Researched ${firstQ}` : "Researched web sources";
 		}
 		if (names.every((n) => n === "grep" || n === "ffgrep") && tools.length === 1) {
-			const pat = typeof tools[0]?.args?.pattern === "string" ? tools[0].args.pattern.trim() : "";
-			return pat ? `Searched for "${smartTitle(pat, 4)}"` : "Searched codebase";
+			const pat = typeof tools[0]?.args?.pattern === "string" ? tools[0].args.pattern.replace(/\s+/g, " ").trim() : "";
+			return pat ? `Searched for "${pat}"` : "Searched codebase";
 		}
 		if (uniqueFiles.length === 1) {
 			const verb = names.every((n) => n === "read") ? "Read" : "Explored";
@@ -427,7 +478,8 @@ function heuristicPhaseTitle(category: PhaseCategory, tools: readonly ToolLike[]
 			const gitMatch = cmd.match(/\bgit\s+(status|diff|log|branch|switch|checkout|commit|push|pull)\b/i);
 			if (gitMatch) return `Ran git ${gitMatch[1]!.toLowerCase()}`;
 			if (sum) return sum;
-			if (cmd) return `Ran ${smartTitle(cmd, 4)}`;
+			const clean = cleanCommand(cmd, tools[0]!.cwd);
+			if (clean) return `Ran ${clean}`;
 		}
 		const allTests = tools.every((t) =>
 			/\b(go\s+test|npm\s+test|bun\s+test|pytest|vitest|jest|cargo\s+test|node\s+--test)\b/i.test(commandOf(t)),
@@ -447,6 +499,7 @@ function heuristicPhaseTitle(category: PhaseCategory, tools: readonly ToolLike[]
 export function buildPhases(items: readonly (AssistantLike | ToolLike)[]): ProgressPhase[] {
 	interface DraftPhase {
 		title: string;
+		narrationLines?: string[];
 		explicitTitle: boolean;
 		category: PhaseCategory;
 		tools: ToolLike[];
@@ -455,13 +508,13 @@ export function buildPhases(items: readonly (AssistantLike | ToolLike)[]): Progr
 
 	const drafts: DraftPhase[] = [];
 	let lastAssistant: AssistantLike | undefined;
-	let pendingNarration: string | undefined;
+	let pendingNarration: string[] | undefined;
 
 	for (const item of items) {
 		if (isIntermediateAssistant(item)) {
 			lastAssistant = item;
-			const narration = extractNarration(item);
-			if (narration) pendingNarration = narration;
+			const lines = extractNarrationLines(item);
+			if (lines.length > 0) pendingNarration = lines;
 			continue;
 		}
 		if (!isToolComponent(item) || item.hideComponent) continue;
@@ -470,7 +523,8 @@ export function buildPhases(items: readonly (AssistantLike | ToolLike)[]): Progr
 		const prev = drafts[drafts.length - 1];
 		if (pendingNarration) {
 			drafts.push({
-				title: pendingNarration,
+				title: pendingNarration[0]!,
+				narrationLines: pendingNarration.length > 1 ? pendingNarration.slice(1) : undefined,
 				explicitTitle: true,
 				category: cat,
 				tools: [item],
@@ -510,6 +564,7 @@ export function buildPhases(items: readonly (AssistantLike | ToolLike)[]): Progr
 		}
 		return {
 			title: d.explicitTitle ? d.title : heuristicPhaseTitle(d.category, d.tools),
+			...(d.narrationLines ? { narrationLines: d.narrationLines } : {}),
 			explicitTitle: d.explicitTitle,
 			category: d.category,
 			tools: d.tools,
@@ -553,7 +608,6 @@ function formatPhaseBadge(phase: ProgressPhase, th: BoxTheme | null): string {
 		parts.push(`${n} ${n === 1 ? "command" : "commands"}`);
 		if (phase.running) parts.push(fg("warning", "running"));
 		else if (phase.hasError) parts.push(fg("error", `${phase.errorCount} failed`));
-		else parts.push(fg("success", "ok"));
 	} else {
 		const n = phase.tools.length;
 		parts.push(`${n} ${n === 1 ? "step" : "steps"}`);
@@ -565,6 +619,60 @@ function formatPhaseBadge(phase: ProgressPhase, th: BoxTheme | null): string {
 	if (parts.length === 0) return "";
 	const sep = phase.category === "explore" ? ", " : " · ";
 	return `${fg("dim", "(")}${parts.map((p) => (p.includes("\x1b[") ? p : fg("dim", p))).join(fg("dim", sep))}${fg("dim", ")")}`;
+}
+
+/** One-line category recap shown inside a collapsed completed Progress box. */
+export function formatCollapsedSummary(phases: readonly ProgressPhase[], th: BoxTheme | null): string {
+	const fg = (color: string, s: string) => (th ? th.fg(color, s) : s);
+	const dim = (s: string) => fg("dim", s);
+	const soft = softOf(th);
+
+	let reads = 0;
+	let searches = 0;
+	const editedFiles = new Set<string>();
+	let editToolCount = 0;
+	let added = 0;
+	let removed = 0;
+	let commands = 0;
+	let other = 0;
+
+	for (const phase of phases) {
+		if (phase.category === "explore") {
+			for (const t of phase.tools) {
+				const n = (t.toolName ?? "").toLowerCase();
+				if (n === "read") reads += 1;
+				else searches += 1;
+			}
+		} else if (phase.category === "edit") {
+			for (const t of phase.tools) {
+				const p = rawPathOf(t);
+				if (p) editedFiles.add(p);
+				editToolCount += 1;
+			}
+			added += phase.added;
+			removed += phase.removed;
+		} else if (phase.category === "run") {
+			commands += phase.tools.length;
+		} else {
+			other += phase.tools.length;
+		}
+	}
+
+	const parts: string[] = [];
+	if (reads > 0) parts.push(soft(`${reads} read`));
+	if (searches > 0) parts.push(soft(`${searches} ${searches === 1 ? "search" : "searches"}`));
+	const editedCount = editedFiles.size || editToolCount;
+	if (editedCount > 0) {
+		const diff =
+			added > 0 || removed > 0
+				? ` ${dim("(")}${fg("toolDiffAdded", `+${added}`)}${dim("/")}${fg("toolDiffRemoved", `-${removed}`)}${dim(")")}`
+				: "";
+		parts.push(`${soft(`${editedCount} edited`)}${diff}`);
+	}
+	if (commands > 0) parts.push(soft(`${commands} ${commands === 1 ? "command" : "commands"}`));
+	if (other > 0) parts.push(soft(`${other} ${other === 1 ? "tool" : "tools"}`));
+
+	return parts.join(dim(" · "));
 }
 
 function renderTopBorder(
@@ -607,12 +715,21 @@ function renderBottomBorder(width: number, dim: (s: string) => string): string {
 	return dim(`╰${"─".repeat(Math.max(0, width - 2))}╯`);
 }
 
+function frameRowExact(content: string, dim: (s: string) => string): string {
+	return `${dim("│")} ${content} ${dim("│")}`;
+}
+
 function padBetween(left: string, right: string, inner: number): string {
 	const rightW = visibleWidth(right);
-	if (rightW === 0) return truncateToWidth(left, inner, "…");
-	const avail = Math.max(4, inner - rightW - 1);
+	if (rightW === 0) {
+		const fitted = truncateToWidth(left, inner, "…");
+		const pad = Math.max(0, inner - visibleWidth(fitted));
+		return pad > 0 ? `${fitted}${" ".repeat(pad)}` : fitted;
+	}
+	const minGap = inner - rightW >= 10 ? 2 : 1;
+	const avail = Math.max(4, inner - rightW - minGap);
 	const fittedLeft = truncateToWidth(left, avail, "…");
-	const gap = Math.max(1, inner - visibleWidth(fittedLeft) - rightW);
+	const gap = Math.max(minGap, inner - visibleWidth(fittedLeft) - rightW);
 	return `${fittedLeft}${" ".repeat(gap)}${right}`;
 }
 
@@ -641,6 +758,20 @@ export class TurnProgressBoxComponent {
 	private scrollHold: HoldRepeat | null = null;
 	private scrollHoldActive = false;
 	private requestRender?: () => void;
+	private detailRenderCache = new WeakMap<
+		object,
+		{ width: number; result: unknown; expanded: boolean; scrollOffset: number; lines: string[] }
+	>();
+	private frameCache: {
+		width: number;
+		maxBody: number;
+		theme: unknown;
+		spin: string;
+		interactionVersion: number;
+		scrollOffset: number | null | undefined;
+		itemsSig: number;
+		lines: string[];
+	} | null = null;
 
 	constructor(state: TurnBoxState) {
 		this.state = state;
@@ -715,8 +846,35 @@ export class TurnProgressBoxComponent {
 	}
 
 	invalidate(): void {
+		this.frameCache = null;
 		// Keep lastHitMap intact until the next render replaces it; mouse events can arrive
 		// between invalidate/requestRender and the throttled frame paint.
+	}
+
+	private computeItemsSig(): number {
+		let sig = 0x811c9dc5 | 0;
+		sig = Math.imul(sig ^ this.items.length, 0x01000193) | 0;
+		for (let i = 0; i < this.items.length; i++) {
+			const item = this.items[i]!;
+			if (isToolComponent(item)) {
+				const flags =
+					(item.isPartial ? 1 : 0) |
+					(item.result ? 2 : 0) |
+					(item.result?.isError ? 4 : 0) |
+					(this.isDetailOpen(item) ? 8 : 0) |
+					(item.hideComponent ? 16 : 0);
+				const dur = Math.trunc(durationMsOf(item));
+				const off = Number((item as unknown as Record<symbol, unknown>)[SCROLL_OFFSET_KEY] ?? 0) | 0;
+				const contentLen = Array.isArray(item.result?.content) ? item.result.content.length : 0;
+				sig = Math.imul(sig ^ flags, 0x01000193) | 0;
+				sig = Math.imul(sig ^ dur, 0x01000193) | 0;
+				sig = Math.imul(sig ^ off, 0x01000193) | 0;
+				sig = Math.imul(sig ^ contentLen, 0x01000193) | 0;
+			} else if (isIntermediateAssistant(item)) {
+				sig = Math.imul(sig ^ (item.isStreaming ? 3 : 1), 0x01000193) | 0;
+			}
+		}
+		return sig;
 	}
 
 	private isPhaseExpanded(phase: ProgressPhase, index: number): boolean {
@@ -755,6 +913,22 @@ export class TurnProgressBoxComponent {
 	render(width: number): string[] {
 		if (width < 8) return [];
 		const th = getActiveTheme<BoxTheme>();
+		const maxBody = expandedBoxBodyLimit();
+		const spin = spinIcon();
+		const itemsSig = this.computeItemsSig();
+		const fc = this.frameCache;
+		if (
+			fc &&
+			fc.width === width &&
+			fc.maxBody === maxBody &&
+			fc.theme === th &&
+			fc.spin === spin &&
+			fc.interactionVersion === this.state.interactionVersion &&
+			fc.scrollOffset === this.state.scrollOffset &&
+			fc.itemsSig === itemsSig
+		) {
+			return fc.lines;
+		}
 		const fg = (color: string, s: string) => (th ? th.fg(color, s) : s);
 		const bold = th?.bold?.bind(th) ?? ((s: string) => s);
 		const dim = (s: string) => fg("dim", s);
@@ -777,12 +951,8 @@ export class TurnProgressBoxComponent {
 
 		const expandedFlags = phases.map((p, i) => this.isPhaseExpanded(p, i));
 		const allExpanded = expandedFlags.every(Boolean);
+		const boxExpanded = this.state.boxExpanded ?? anyRunning;
 
-		const headerIcon = anyRunning
-			? fg("warning", spinIcon())
-			: totalErrors > 0
-				? fg("error", "✗")
-				: fg("success", "✓");
 		const stepCount = `${totalTools} ${totalTools === 1 ? "step" : "steps"}`;
 		const headerMeta = [
 			fg("muted", stepCount),
@@ -791,9 +961,47 @@ export class TurnProgressBoxComponent {
 		]
 			.filter(Boolean)
 			.join(dim(" · "));
-		const headerLeft = `${headerIcon} ${fg("accent", bold("Progress"))}${dim(" · ")}${headerMeta}`;
+		const headerLeft = `${fg("accent", bold("Progress"))}${dim(" · ")}${headerMeta}`;
+
+		if (!boxExpanded) {
+			this.stopScrollHold();
+			const topLine = renderTopBorder(width, headerLeft, "", dim(SHOW_LABEL), dim);
+			const summaryLine = frameRowExact(padBetween(formatCollapsedSummary(phases, th), "", inner), dim);
+			const botLine = renderBottomBorder(width, dim);
+			const lines: string[] = ["", topLine, summaryLine, botLine];
+			this.lastHitMap = {
+				width,
+				maxBody,
+				boxExpanded: false,
+				summaryRow: 2,
+				headerBoxToggleSpans: buttonSpan(topLine, 1, SHOW_LABEL, width - 1),
+				headerToggleSpans: [],
+				scrollUpSpans: [],
+				scrollDownSpans: [],
+				scrollOffset: 0,
+				maxOffset: 0,
+				scrollStep: Math.max(1, Math.floor(maxBody / 2)),
+				allExpanded,
+				phases: [],
+				tools: [],
+				details: [],
+			};
+			this.frameCache = {
+				width,
+				maxBody,
+				theme: th,
+				spin,
+				interactionVersion: this.state.interactionVersion,
+				scrollOffset: this.state.scrollOffset,
+				itemsSig,
+				lines,
+			};
+			return lines;
+		}
+
 		const toggleText = allExpanded ? COLLAPSE_ALL_LABEL : EXPAND_ALL_LABEL;
-		const headerRight = dim(toggleText);
+		const showAllToggle = width >= 56;
+		const headerRight = showAllToggle ? `${dim(toggleText)}${dim(" · ")}${dim(HIDE_LABEL)}` : dim(HIDE_LABEL);
 
 		const bodyLines: string[] = [];
 		const logicalPhases: Array<{ bodyRow: number; phaseIndex: number }> = [];
@@ -807,6 +1015,8 @@ export class TurnProgressBoxComponent {
 			tool: ToolLike;
 		}> = [];
 
+		const maxDurW = phases.reduce((m, p) => (p.durationMs > 0 ? Math.max(m, fmtMs(p.durationMs).length) : m), 0);
+
 		for (let i = 0; i < phases.length; i++) {
 			const phase = phases[i]!;
 			const expanded = expandedFlags[i]!;
@@ -816,17 +1026,45 @@ export class TurnProgressBoxComponent {
 				: phase.hasError
 					? fg("error", "✗")
 					: fg("success", "✓");
-			const titleText = phase.hasError ? fg("error", phase.title) : fg("text", phase.title);
+			const styleTitle = (s: string) => (phase.hasError ? fg("error", s) : fg("text", s));
 			const badge = width >= 54 ? formatPhaseBadge(phase, th) : "";
-			const durText = phase.durationMs > 0 ? dim(fmtMs(phase.durationMs)) : "";
+			const durText = phase.durationMs > 0 ? dim(fmtMs(phase.durationMs).padStart(maxDurW)) : "";
 
-			const leftMain = `${arrow} ${statusIcon} ${titleText}`;
 			const rightMain = [badge, durText].filter(Boolean).join("  ");
-			const phaseBodyRow = bodyLines.length;
-			bodyLines.push(boxRow(padBetween(leftMain, rightMain, inner), width, dim));
-			logicalPhases.push({ bodyRow: phaseBodyRow, phaseIndex: i });
+			if (!expanded) {
+				const leftMain = `${arrow} ${statusIcon} ${styleTitle(phase.title)}`;
+				const phaseBodyRow = bodyLines.length;
+				bodyLines.push(frameRowExact(padBetween(leftMain, rightMain, inner), dim));
+				logicalPhases.push({ bodyRow: phaseBodyRow, phaseIndex: i });
+				continue;
+			}
 
-			if (!expanded) continue;
+			const rightW = visibleWidth(rightMain);
+			const prefix = `${arrow} ${statusIcon} `;
+			const prefixW = visibleWidth(prefix);
+			const minGap = rightW > 0 && inner - rightW >= 10 ? 2 : rightW > 0 ? 1 : 0;
+			const firstAvail = Math.max(8, inner - prefixW - rightW - minGap);
+			const contIndent = " ".repeat(prefixW);
+			const contAvail = Math.max(8, inner - prefixW);
+			const wrappedTitle = wrapTextWithAnsi(styleTitle(phase.title), firstAvail);
+			const firstLine = wrappedTitle[0] ?? "";
+			const firstRow = bodyLines.length;
+			bodyLines.push(frameRowExact(padBetween(`${prefix}${firstLine}`, rightMain, inner), dim));
+			logicalPhases.push({ bodyRow: firstRow, phaseIndex: i });
+			for (let w = 1; w < wrappedTitle.length; w++) {
+				const contRow = bodyLines.length;
+				bodyLines.push(boxRow(`${contIndent}${wrappedTitle[w]}`, width, dim));
+				logicalPhases.push({ bodyRow: contRow, phaseIndex: i });
+			}
+			if (phase.narrationLines) {
+				for (const extra of phase.narrationLines) {
+					for (const wl of wrapTextWithAnsi(soft(extra), contAvail)) {
+						const extraRow = bodyLines.length;
+						bodyLines.push(boxRow(`${contIndent}${wl}`, width, dim));
+						logicalPhases.push({ bodyRow: extraRow, phaseIndex: i });
+					}
+				}
+			}
 
 			for (let j = 0; j < phase.tools.length; j++) {
 				const tool = phase.tools[j]!;
@@ -852,17 +1090,56 @@ export class TurnProgressBoxComponent {
 				const hintLabel = detailOpen ? HIDE_LABEL : SHOW_LABEL;
 				const rightParts = [dur, hintLabel].filter(Boolean).join(" · ");
 				const toolRight = dim(rightParts);
-				const toolLeft = `${branch} ${toolIcon} ${nameText}${targetStyled}${statText}`;
-				const toolBodyRow = bodyLines.length;
-				bodyLines.push(boxRow(padBetween(toolLeft, toolRight, inner), width, dim));
-				logicalTools.push({ bodyRow: toolBodyRow, tool, hintLabel });
-
-				if (!detailOpen) continue;
-
 				const detailIndent = isLast ? "      " : "  │   ";
+
+				if (!detailOpen) {
+					const toolLeft = `${branch} ${toolIcon} ${nameText}${targetStyled}${statText}`;
+					const toolBodyRow = bodyLines.length;
+					bodyLines.push(frameRowExact(padBetween(toolLeft, toolRight, inner), dim));
+					logicalTools.push({ bodyRow: toolBodyRow, tool, hintLabel });
+					continue;
+				}
+
+				const toolPrefix = `${branch} ${toolIcon} `;
+				const toolPrefixW = visibleWidth(toolPrefix);
+				const toolRightW = visibleWidth(toolRight);
+				const toolMinGap = toolRightW > 0 && inner - toolRightW >= 10 ? 2 : toolRightW > 0 ? 1 : 0;
+				const toolFirstAvail = Math.max(8, inner - toolPrefixW - toolRightW - toolMinGap);
+				const wrappedTool = wrapTextWithAnsi(`${nameText}${targetStyled}${statText}`, toolFirstAvail);
+				const toolFirstRow = bodyLines.length;
+				bodyLines.push(frameRowExact(padBetween(`${toolPrefix}${wrappedTool[0] ?? ""}`, toolRight, inner), dim));
+				logicalTools.push({ bodyRow: toolFirstRow, tool, hintLabel });
+				for (let w = 1; w < wrappedTool.length; w++) {
+					const contRow = bodyLines.length;
+					bodyLines.push(boxRow(`${dim(detailIndent)}${wrappedTool[w]}`, width, dim));
+					logicalTools.push({ bodyRow: contRow, tool, hintLabel: "" });
+				}
+
 				const indentCols = 2 + visibleWidth(detailIndent); // `│ ` + detailIndent
 				const detailWidth = Math.max(16, width - indentCols - 2);
-				const rawDetail = tool.render(detailWidth);
+				const toolScroll = Number((tool as unknown as Record<symbol, unknown>)[SCROLL_OFFSET_KEY] ?? 0);
+				const cachedDetail = !toolRunning ? this.detailRenderCache.get(tool) : undefined;
+				let rawDetail: readonly string[];
+				if (
+					cachedDetail &&
+					cachedDetail.width === detailWidth &&
+					cachedDetail.result === tool.result &&
+					cachedDetail.expanded === detailOpen &&
+					cachedDetail.scrollOffset === toolScroll
+				) {
+					rawDetail = cachedDetail.lines;
+				} else {
+					rawDetail = tool.render(detailWidth);
+					if (!toolRunning && tool.result) {
+						this.detailRenderCache.set(tool, {
+							width: detailWidth,
+							result: tool.result,
+							expanded: detailOpen,
+							scrollOffset: toolScroll,
+							lines: [...rawDetail],
+						});
+					}
+				}
 				// Drop leading empty spacer line from fallback tool renderers.
 				let startIdx = 0;
 				while (startIdx < rawDetail.length && stripAnsi(rawDetail[startIdx]!).trim() === "") startIdx += 1;
@@ -886,7 +1163,6 @@ export class TurnProgressBoxComponent {
 
 		// Cap tall boxes with the same adaptive viewport limit and `↑/↓ N more` border
 		// affordances used by chatbox and expanded tool boxes.
-		const maxBody = expandedBoxBodyLimit();
 		const maxOffset = Math.max(0, bodyLines.length - maxBody);
 		let offset = 0;
 		if (maxOffset === 0) {
@@ -916,7 +1192,8 @@ export class TurnProgressBoxComponent {
 		const lines: string[] = ["", topLine, ...visibleBody, botLine];
 		const botRow = lines.length - 1;
 
-		const headerToggleSpans = buttonSpan(topLine, 1, toggleText, width - 1);
+		const headerBoxToggleSpans = buttonSpan(topLine, 1, HIDE_LABEL, width - 1);
+		const headerToggleSpans = showAllToggle ? buttonSpan(topLine, 1, toggleText, width - 1) : [];
 		const scrollUpSpans = aboveLabel ? buttonSpan(topLine, 1, aboveLabel, width - 1) : [];
 		const scrollDownSpans = belowLabel ? buttonSpan(botLine, botRow, belowLabel, width - 1) : [];
 
@@ -954,6 +1231,9 @@ export class TurnProgressBoxComponent {
 		this.lastHitMap = {
 			width,
 			maxBody,
+			boxExpanded: true,
+			summaryRow: null,
+			headerBoxToggleSpans,
 			headerToggleSpans,
 			scrollUpSpans,
 			scrollDownSpans,
@@ -964,6 +1244,16 @@ export class TurnProgressBoxComponent {
 			phases: hitPhases,
 			tools: hitTools,
 			details: hitDetails,
+		};
+		this.frameCache = {
+			width,
+			maxBody,
+			theme: th,
+			spin,
+			interactionVersion: this.state.interactionVersion,
+			scrollOffset: this.state.scrollOffset,
+			itemsSig,
+			lines,
 		};
 		return lines;
 	}
@@ -1051,6 +1341,7 @@ export class TurnProgressBoxComponent {
 			}
 		}
 
+		const onHeaderBoxToggle = inSpans(hit.headerBoxToggleSpans, event.y, event.x);
 		const onHeaderToggle = inSpans(hit.headerToggleSpans, event.y, event.x);
 		const onScrollUp = inSpans(hit.scrollUpSpans, event.y, event.x);
 		const onScrollDown = inSpans(hit.scrollDownSpans, event.y, event.x);
@@ -1059,9 +1350,9 @@ export class TurnProgressBoxComponent {
 		const hitTool = hit.tools.find((t) => t.row === event.y);
 		const onToolHint = hitTool ? inSpans(hitTool.hintSpans, event.y, event.x) : false;
 
-		// Explicit controls ([expand all], [collapse all], ↑/↓ N more, [show], [hide], and
+		// Explicit controls ([show], [hide], [expand all], [collapse all], ↑/↓ N more, and
 		// phase ▸/▾ chevron) act immediately on left press so 1-cell drift never drops the action.
-		if ((onHeaderToggle || onScrollUp || onScrollDown || onToolHint || onPhaseChevron) && event.type === "press" && event.button === "left") {
+		if ((onHeaderBoxToggle || onHeaderToggle || onScrollUp || onScrollDown || onToolHint || onPhaseChevron) && event.type === "press" && event.button === "left") {
 			if (onScrollUp || onScrollDown) {
 				const dir: -1 | 1 = onScrollUp ? -1 : 1;
 				const next = Math.max(0, Math.min(hit.maxOffset, hit.scrollOffset + dir * Math.max(1, hit.scrollStep)));
@@ -1071,7 +1362,16 @@ export class TurnProgressBoxComponent {
 				this.bumpAndRequestRender();
 				return { handled: true, render: true };
 			}
-			if (onHeaderToggle) {
+			if (onHeaderBoxToggle) {
+				const nextBox = !hit.boxExpanded;
+				this.state.boxExpanded = nextBox;
+				if (!nextBox) {
+					this.state.scrollOffset = null;
+					for (const item of this.items) {
+						if (isToolComponent(item)) this.setDetailOpen(item, false);
+					}
+				}
+			} else if (onHeaderToggle) {
 				const nextAll = !hit.allExpanded;
 				this.state.phaseOverrides.clear();
 				this.state.allOverride = nextAll;
@@ -1093,6 +1393,11 @@ export class TurnProgressBoxComponent {
 
 		// Row body clicks act on single left click so drag-to-select still works for copying text.
 		if (event.type === "click" && event.button === "left" && (event.clickCount ?? 1) === 1) {
+			if (!hit.boxExpanded && hit.summaryRow === event.y) {
+				this.state.boxExpanded = true;
+				this.bumpAndRequestRender();
+				return { handled: true, render: true };
+			}
 			if (hitPhase && this.togglePhase(hit, hitPhase)) {
 				this.bumpAndRequestRender();
 				return { handled: true, render: true };
@@ -1152,6 +1457,7 @@ export function syncProgressBoxesExpanded(children: readonly unknown[], expanded
 		if (!state) continue;
 		state.phaseOverrides.clear();
 		state.detailOpen = new WeakMap();
+		state.boxExpanded = expanded;
 		state.allOverride = expanded;
 		state.scrollOffset = expanded ? 0 : null;
 		state.interactionVersion += 1;
@@ -1179,18 +1485,19 @@ export function projectTranscriptChildren(
 
 	while (i < children.length) {
 		const child = children[i];
-		if (!isIntermediateAssistant(child) && !isToolComponent(child)) {
+		if (!isSilentIntermediateAssistant(child) && !isToolComponent(child)) {
 			out.push(child);
 			i += 1;
 			continue;
 		}
 
-		// Collect contiguous run of intermediate assistants and tool executions.
+		// Collect contiguous run of silent intermediate assistants and tool executions.
+		// Assistant messages with visible text stay outside as normal chat messages.
 		const run: (AssistantLike | ToolLike)[] = [];
 		let firstVisibleTool: ToolLike | undefined;
 		while (i < children.length) {
 			const cur = children[i];
-			if (isIntermediateAssistant(cur)) {
+			if (isSilentIntermediateAssistant(cur)) {
 				run.push(cur);
 				i += 1;
 			} else if (isToolComponent(cur)) {

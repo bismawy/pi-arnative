@@ -339,7 +339,7 @@ export function shedMessagesForByteLimit<T extends MessageLike>(
 ): { messages: T[]; bytes: number; changed: boolean } {
 	const trimLabel = trimLabelForMb(limitMb);
 	const sizes = messages.map((m) => jsonByteLength(m));
-	let totalBytes = jsonByteLength(messages);
+	let totalBytes = 2 + sizes.reduce((a, b) => a + b, 0) + Math.max(0, sizes.length - 1);
 	if (totalBytes <= targetMsgBytes || messages.length === 0) {
 		return { messages: messages as T[], bytes: totalBytes, changed: false };
 	}
@@ -607,6 +607,12 @@ export default function registerAutoCompact(pi: ExtensionAPI): void {
 	pi.on("before_provider_request", async (event) => {
 		if (state.inFlight || state.compacting) return;
 		if (!state.awaitingContextPayload || state.lastMessagesBytes <= 0) return;
+		// Overhead (system prompt + tool schemas) is stable within a session/model;
+		// avoid re-stringifying multi-MB payloads on every turn once measured.
+		if (state.overheadBytes > 0 && !state.saw413) {
+			state.awaitingContextPayload = false;
+			return;
+		}
 		const payload = (event as { payload?: unknown } | undefined)?.payload;
 		const bytes = jsonByteLength(payload);
 		if (bytes <= 0) return;
