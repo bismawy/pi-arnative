@@ -189,14 +189,29 @@ test("groups chronological phases, keeps conclusion below box, and preserves cha
 		// Raw children array must never be mutated.
 		assert.equal(chat.children.length, originalCount, "chatContainer.children stays untouched");
 
-		// Projected output contains 1 progress box with 3 chronological phases + conclusion below it.
-		const headerIdx = plain.findIndex((l) => l.includes("Progress") && l.includes("6 steps") && l.includes("[expand all]"));
-		assert.ok(headerIdx >= 0, "renders a single Progress box header with step count and [expand all]");
+		// Finished turn auto-collapses into a 1-line category summary with [show] and no leading status icon on Progress.
+		const collapsedHeaderIdx = plain.findIndex((l) => l.includes("╭─ Progress ·") && l.includes("6 steps") && l.includes("[show]"));
+		assert.ok(collapsedHeaderIdx >= 0, `renders collapsed Progress header without status icon: ${plain.join(" | ")}`);
+		assert.ok(
+			plain.some((l) => l.includes("1 read") && l.includes("1 search") && l.includes("3 edited (+2/-1)") && l.includes("1 command")),
+			`collapsed body shows category summary: ${plain.join(" | ")}`,
+		);
+		assert.ok(plain.some((l) => l.includes("Paket internal/overlayipc selesai dimigrasi.")), "final conclusion renders below collapsed box");
 
-		const exploreIdx = plain.findIndex((l) => l.includes("▸") && l.includes("Explored overlay_ipc.go"));
-		const editIdx = plain.findIndex((l) => l.includes("▸") && l.includes("Created & updated overlayipc files") && l.includes("+2/-1"));
-		const testIdx = plain.findIndex((l) => l.includes("▸") && l.includes("Verified tests"));
-		const conclusionIdx = plain.findIndex((l) => l.includes("Paket internal/overlayipc selesai dimigrasi."));
+		// Click [show] to expand the Progress box and verify the 3 chronological phases.
+		const showCol = plain[collapsedHeaderIdx]!.lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", showCol + 1, collapsedHeaderIdx, 92, lines.length)));
+		chat.handleMouse(mouseAt("release", showCol + 1, collapsedHeaderIdx, 92, lines.length));
+		const openLines = chat.render(92);
+		const openPlain = openLines.map(stripAnsi);
+
+		const headerIdx = openPlain.findIndex((l) => l.includes("╭─ Progress ·") && l.includes("6 steps") && l.includes("[expand all]") && l.includes("[hide]"));
+		assert.ok(headerIdx >= 0, "opened Progress box header shows [expand all] and [hide]");
+
+		const exploreIdx = openPlain.findIndex((l) => l.includes("▸") && l.includes("Explored overlay_ipc.go"));
+		const editIdx = openPlain.findIndex((l) => l.includes("▸") && l.includes("Created & updated overlayipc files") && l.includes("+2/-1"));
+		const testIdx = openPlain.findIndex((l) => l.includes("▸") && l.includes("Verified tests"));
+		const conclusionIdx = openPlain.findIndex((l) => l.includes("Paket internal/overlayipc selesai dimigrasi."));
 
 		assert.ok(exploreIdx > headerIdx, "phase 1 (Explore) appears in chronological order");
 		assert.ok(editIdx > exploreIdx, "phase 2 (Edit) appears after Explore with diff stats");
@@ -204,17 +219,17 @@ test("groups chronological phases, keeps conclusion below box, and preserves cha
 		assert.ok(conclusionIdx > testIdx, "final conclusion renders outside below the progress box");
 
 		// Settled phases start collapsed, so individual tool rows are hidden until clicked.
-		assert.ok(!plain.some((l) => l.includes("protocol_test.go")), "collapsed phase hides child tool rows");
+		assert.ok(!openPlain.some((l) => l.includes("protocol_test.go")), "collapsed phase hides child tool rows");
 
 		// Top and bottom borders close cleanly at exact width.
-		assert.ok(plain[headerIdx]!.startsWith("╭") && plain[headerIdx]!.endsWith("╮"), `top border closes cleanly: ${plain[headerIdx]}`);
-		assert.equal(visibleWidth(lines[headerIdx]!), 92, "top border fills exact width");
-		const bottomIdx = plain.findIndex((l) => l.startsWith("╰"));
-		assert.ok(bottomIdx > testIdx && plain[bottomIdx]!.endsWith("╯"), "bottom border closes cleanly");
-		assert.equal(visibleWidth(lines[bottomIdx]!), 92, "bottom border fills exact width");
+		assert.ok(openPlain[headerIdx]!.startsWith("╭") && openPlain[headerIdx]!.endsWith("╮"), `top border closes cleanly: ${openPlain[headerIdx]}`);
+		assert.equal(visibleWidth(openLines[headerIdx]!), 92, "top border fills exact width");
+		const bottomIdx = openPlain.findIndex((l) => l.startsWith("╰"));
+		assert.ok(bottomIdx > testIdx && openPlain[bottomIdx]!.endsWith("╯"), "bottom border closes cleanly");
+		assert.equal(visibleWidth(openLines[bottomIdx]!), 92, "bottom border fills exact width");
 
 		// Every line stays within requested terminal width.
-		for (const line of lines) {
+		for (const line of openLines) {
 			assert.ok(visibleWidth(line) <= 92, `line exceeds width 92: ${stripAnsi(line)}`);
 		}
 	});
@@ -247,6 +262,13 @@ test("clicking phase row, tool [show]/[hide], and header [expand all]/[collapse 
 		const width = 90;
 		let lines = chat.render(width);
 		let plain = lines.map(stripAnsi);
+
+		// Finished turn starts auto-collapsed; clicking the summary row opens the box.
+		const summaryRow = plain.findIndex((l) => l.includes("1 read") && l.includes("1 edited"));
+		assert.ok(summaryRow >= 0, "finished turn starts collapsed with category summary");
+		assert.ok(chat.handleMouse(mouseAt("click", 8, summaryRow, width, lines.length)), "clicking summary opens box");
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
 
 		// Press alone on phase row does not toggle (preserves drag-to-select).
 		const editPhaseRow = plain.findIndex((l) => l.includes("Updated a.ts"));
@@ -303,6 +325,18 @@ test("clicking phase row, tool [show]/[hide], and header [expand all]/[collapse 
 		assert.ok(plain.some((l) => l.includes("[expand all]")), "header returns to [expand all]");
 		assert.equal(t2.expanded, false, "[collapse all] closes nested tool detail");
 		assert.ok(!plain.some((l) => l.includes("detail row")), "collapsed box hides nested detail lines");
+
+		// Pressing [hide] in header collapses the whole Progress box back to its 1-line summary.
+		const hideBoxRow = plain.findIndex((l) => l.includes("[hide]"));
+		const hideBoxCol = plain[hideBoxRow]!.lastIndexOf("[hide]");
+		chat.handleMouse(mouseAt("press", hideBoxCol + 2, hideBoxRow, width, lines.length));
+		chat.handleMouse(mouseAt("release", hideBoxCol + 2, hideBoxRow, width, lines.length));
+		chat.handleMouse(mouseAt("click", hideBoxCol + 2, hideBoxRow, width, lines.length));
+
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
+		assert.ok(plain.some((l) => l.includes("╭─ Progress ·") && l.includes("[show]")), "[hide] collapses box back to [show]");
+		assert.ok(plain.some((l) => l.includes("1 read") && l.includes("1 edited")), "[hide] restores category summary row");
 	});
 });
 
@@ -315,16 +349,17 @@ test("auto-expands running and failed phases, supports Classic mode, Render cach
 		for (const c of [tDone, tRun]) chat.addChild(c);
 		attachChatContainer(chat);
 
-		// While tRun is partial, phase 1 (done) stays collapsed and phase 2 (running) auto-expands.
+		// While tRun is partial, box is auto-open (no status icon on Progress), phase 1 (done) collapses and phase 2 (running) auto-expands.
 		let plain = chat.render(84).map(stripAnsi);
+		assert.ok(plain.some((l) => l.includes("╭─ Progress ·")), "running Progress title has no leading status icon");
 		assert.ok(plain.some((l) => l.includes("▸") && l.includes("Read a.ts")), "finished phase collapses");
 		assert.ok(plain.some((l) => l.includes("▾") && l.includes("Verified tests")), "running phase auto-expands");
 
-		// Once tRun finishes cleanly and an error tool exists, error phase stays auto-expanded.
+		// Once all tools finish, the box auto-collapses while keeping `1 failed` visible in the header.
 		tRun.updateResult({ content: [{ type: "text", text: "ok" }], isError: false, durationMs: 100 } as never, false);
 		chat.addChild(tErr);
 		plain = chat.render(84).map(stripAnsi);
-		assert.ok(plain.some((l) => l.includes("✗") && l.includes("1 failed")), "error phase surfaces failure visibly");
+		assert.ok(plain.some((l) => l.includes("╭─ Progress ·") && l.includes("1 failed") && l.includes("[show]")), "finished box auto-collapses with 1 failed in header");
 
 		// Narrow width (44 cols) never overflows and keeps closing corners intact.
 		const narrow = chat.render(44);
@@ -366,6 +401,14 @@ test("mouse gestures stay reliable across release-before-render, 1px drag drift,
 		const width = 90;
 		let lines = chat.render(width);
 		let plain = lines.map(stripAnsi);
+
+		// Open finished box via [show] first.
+		const boxShowRow = plain.findIndex((l) => l.includes("[show]"));
+		const boxShowCol = plain[boxShowRow]!.lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", boxShowCol + 2, boxShowRow, width, lines.length)));
+		chat.handleMouse(mouseAt("release", boxShowCol + 2, boxShowRow, width, lines.length));
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
 
 		// 1. Press [expand all], then drift 1px and release BEFORE any re-render (no synthesized click).
 		const expRow = plain.findIndex((l) => l.includes("[expand all]"));
@@ -434,7 +477,15 @@ test("long turns (41+ steps with failed phase) stay interactive under render cac
 		const width = 100;
 		let lines = chat.render(width);
 		let plain = lines.map(stripAnsi);
-		assert.ok(plain.some((l) => l.includes("41 steps") && l.includes("1 failed")), "renders 41-step failed header");
+		assert.ok(plain.some((l) => l.includes("41 steps") && l.includes("1 failed") && l.includes("[show]")), "renders 41-step failed collapsed header");
+
+		// Open the finished box via [show] to inspect phases (failed phase is auto-expanded inside).
+		const openRow = plain.findIndex((l) => l.includes("[show]"));
+		const openCol = plain[openRow]!.lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", openCol + 2, openRow, width, lines.length)));
+		chat.handleMouse(mouseAt("release", openCol + 2, openRow, width, lines.length));
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
 		assert.ok(plain.some((l) => l.includes("▾") && l.includes("Verified tests")), "failed phase auto-expands");
 
 		// 1. Collapse the auto-expanded failed phase.
@@ -523,6 +574,14 @@ test("tall multi-phase turns cap viewport height with ↑/↓ N more borders and
 		let lines = chat.render(width);
 		let plain = lines.map(stripAnsi);
 
+		// Open finished 20-phase box via [show].
+		const openRow = plain.findIndex((l) => l.includes("[show]"));
+		const openCol = plain[openRow]!.lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", openCol + 2, openRow, width, lines.length)));
+		chat.handleMouse(mouseAt("release", openCol + 2, openRow, width, lines.length));
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
+
 		// Height is bounded (leading spacer + top + <=12 body + bottom <= 15 lines).
 		assert.ok(lines.length <= 15, `viewport capped tall 20-phase box, got ${lines.length} lines`);
 		// Auto-scroll tails the newest row: the bottom is visible and the error stays
@@ -588,9 +647,17 @@ test("auto-scroll stays pinned to the newest row across inter-tool gaps after an
 		attachChatContainer(chat);
 
 		const width = 96;
-		// Inter-tool gap: nothing running, the turn mid-flight. Auto mode tails the bottom.
+		// Open the box so we can verify viewport auto-scroll behavior across inter-tool gaps.
 		let lines = chat.render(width);
 		let plain = lines.map(stripAnsi);
+		const openRow = plain.findIndex((l) => l.includes("[show]"));
+		const openCol = plain[openRow]!.lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", openCol + 2, openRow, width, lines.length)));
+		chat.handleMouse(mouseAt("release", openCol + 2, openRow, width, lines.length));
+
+		// Inter-tool gap: nothing running, the turn mid-flight. Auto mode tails the bottom.
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
 		assert.ok(plain.some((l) => /↑ \d+ more/.test(l)), "viewport is scrolled, not showing the head");
 		assert.ok(plain.some((l) => l.includes("step-11") || l.includes("file12.rs")), "newest rows stay visible in the gap");
 		assert.ok(!plain.some((l) => l.includes("✗") && l.includes("broken.rs")), "the early error does not steal the viewport");
@@ -609,5 +676,62 @@ test("auto-scroll stays pinned to the newest row across inter-tool gaps after an
 		plain = lines.map(stripAnsi);
 		assert.ok(plain.some((l) => l.includes("echo live")), "finished last tool stays visible");
 		assert.ok(!plain.some((l) => /↓ \d+ more/.test(l)), "still pinned to the bottom after completion");
+	});
+});
+
+test("keeps assistant text messages outside progress box while wrapping long sub-tool rows and stripping cd cwd", () => {
+	withEnv(() => {
+		const chat = new Container();
+		const longNote =
+			"Penyebabnya ketemu. Pesan narasi asisten ini harus tetap tampil di luar Progress box sebagai pesan chat biasa.";
+		const longCmd = "cd D:/workspace/Pi/pi-arnative && grep -rn wrapTextWithAnsi lib/features/progress-group.ts test/progress-group.test.ts";
+		const a1 = makeAssistant([
+			{ type: "text", text: longNote },
+			{ type: "toolCall", id: "w1", name: "bash", arguments: { command: longCmd } },
+		]);
+		const t1 = makeTool("bash", "w1", { command: longCmd }, { text: "match line 1", durationMs: 1200 });
+		t1.cwd = "D:\\workspace\\Pi\\pi-arnative";
+		chat.addChild(a1);
+		chat.addChild(t1);
+		attachChatContainer(chat);
+
+		const width = 84;
+		// Assistant text renders outside above the Progress box; finished box auto-collapses with category summary.
+		let lines = chat.render(width);
+		let plain = lines.map(stripAnsi);
+		const headerIdx = plain.findIndex((l) => l.includes("╭─ Progress ·"));
+		const noteIdx = plain.findIndex((l) => l.includes("Penyebabnya ketemu"));
+		assert.ok(noteIdx >= 0 && noteIdx < headerIdx, "assistant text message renders outside above the progress box");
+		assert.ok(!plain.slice(headerIdx).some((l) => l.includes("Penyebabnya ketemu")), "progress box does not swallow assistant text");
+		assert.ok(plain.some((l) => l.includes("1 command")), "collapsed box shows category summary");
+		for (const l of lines) assert.ok(visibleWidth(l) <= width, `collapsed line overflows ${width}: ${stripAnsi(l)}`);
+
+		// Open box via [show], then expand phase: full command title wraps + redundant `cd <cwd> &&` is stripped.
+		const boxShowCol = plain[headerIdx]!.lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", boxShowCol + 1, headerIdx, width, lines.length)));
+		chat.handleMouse(mouseAt("release", boxShowCol + 1, headerIdx, width, lines.length));
+		chat.handleMouse(mouseAt("click", boxShowCol + 1, headerIdx, width, lines.length));
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
+		assert.ok(!plain.some((l) => l.includes("· ok")), "run badge omits redundant ok label");
+
+		const phaseRow = plain.findIndex((l) => l.includes("▸"));
+		assert.ok(chat.handleMouse(mouseAt("click", 10, phaseRow, width, lines.length)));
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
+		assert.ok(plain.some((l) => l.includes("grep -rn wrapTextWithAnsi")), "sub-tool strips redundant cd <cwd> && prefix");
+		assert.ok(!plain.some((l) => l.includes("cd D:/workspace/Pi/pi-arnative")), "redundant cd prefix is not rendered");
+		for (const l of lines) assert.ok(visibleWidth(l) <= width, `expanded line overflows ${width}: ${stripAnsi(l)}`);
+
+		// Open sub-tool [show]: long command wraps cleanly to [hide] without truncating tail.
+		const toolRow = plain.findIndex((l) => l.includes("[show]"));
+		const showCol = plain[toolRow]!.lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", showCol + 1, toolRow, width, lines.length)));
+		chat.handleMouse(mouseAt("release", showCol + 1, toolRow, width, lines.length));
+		lines = chat.render(width);
+		plain = lines.map(stripAnsi);
+		assert.ok(plain.some((l) => l.includes("[hide]")), "sub-tool switched to [hide]");
+		assert.ok(plain.some((l) => l.includes("test/progress-group.test.ts")), "opened sub-tool wraps full command");
+		for (const l of lines) assert.ok(visibleWidth(l) <= width, `opened tool line overflows ${width}: ${stripAnsi(l)}`);
 	});
 });

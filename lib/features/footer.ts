@@ -375,8 +375,36 @@ let gitRefreshQueuedCwd: string | null = null;
 let lastGitRefreshMs = 0;
 /** Tool bursts (a turn with ten edits) would otherwise run two git processes per tool;
  *  coalesce them into one refresh per window, with a trailing run so the final state lands. */
-const GIT_REFRESH_MIN_INTERVAL_MS = 500;
+const GIT_REFRESH_MIN_INTERVAL_MS = 2500;
 let gitRefreshTrailing: ReturnType<typeof setTimeout> | null = null;
+
+/** Tools that cannot mutate the git worktree — skip spawning git status/diff after them. */
+const READ_ONLY_GIT_TOOLS = new Set([
+	"read",
+	"grep",
+	"ffgrep",
+	"find",
+	"fffind",
+	"ls",
+	"lsp_diagnostics",
+	"web_search",
+	"fetch_content",
+	"get_search_content",
+	"source_check",
+	"todo",
+	"scratchpad",
+	"ask_user_question",
+	"plan_mode_question",
+	"memory_read",
+	"memory_search",
+	"memory_status",
+]);
+
+function toolMayChangeGit(toolName: string | undefined): boolean {
+	if (!toolName) return true;
+	const n = toolName.toLowerCase();
+	return !READ_ONLY_GIT_TOOLS.has(n);
+}
 
 async function refreshGit(cwd: string, opts: { force?: boolean } = {}): Promise<void> {
 	if (!opts.force) {
@@ -938,6 +966,7 @@ interface UsageTotals {
 
 let usageScanManager: object | undefined;
 let usageScanLeaf: unknown;
+let usageScanPriceTable: PriceTable | null = null;
 // A stream mutates the same leaf, so its delta updates the cached prefix. A different
 // manager or leaf must rescan: equal-length /tree branches can have different usage.
 
@@ -1078,9 +1107,10 @@ export function getUsage(
 	dim: (t: string) => string = soft,
 ): string {
 	const branch = ctx.sessionManager.getBranch();
-	// Memoized on models.json's stat, so this is one statSync per frame, not a read.
-	const priceTable = loadPriceTable();
 	const leaf = branch[branch.length - 1];
+	const cacheFresh = Date.now() - usageScanAt < 2000 && branch.length === usageScanLen && ctx.sessionManager === usageScanManager && leaf === usageScanLeaf;
+	// Memoized on models.json's stat; reuse the cached table during the 2s window to avoid statSync per frame.
+	const priceTable = cacheFresh && usageScanPriceTable ? usageScanPriceTable : loadPriceTable();
 	const last = lastUsageOf(branch, priceTable);
 	let inp = 0;
 	let out = 0;
@@ -1089,7 +1119,7 @@ export function getUsage(
 	let costEstimated = 0;
 	let winInp = 0;
 	let winRead = 0;
-	if (Date.now() - usageScanAt < 2000 && branch.length === usageScanLen && ctx.sessionManager === usageScanManager && leaf === usageScanLeaf) {
+	if (cacheFresh) {
 		// Cached sums + the streaming delta of the last message (mutated in place).
 		inp = usageScanNums.inp + last.inp - usageScanLast.inp;
 		out = usageScanNums.out + last.out - usageScanLast.out;
@@ -1142,6 +1172,7 @@ export function getUsage(
 		usageScanWinLast = last.assistant === true && assist.length > 2 ? { inp: last.inp, read: last.read } : null;
 		usageScanManager = ctx.sessionManager;
 		usageScanLeaf = leaf;
+		usageScanPriceTable = priceTable;
 	}
 	usageTotals = { inp, read };
 	usageWindow = { inp: winInp, read: winRead };
@@ -1277,19 +1308,31 @@ export function wrapInputListener(tui: unknown): () => void {
 /** Past the boundary, where `idle()` is still false because it is a strict `>` (~one frame). */
 const IDLE_PROBE_EPSILON_MS = 25;
 
-export function armIdleProbe(now: number = Date.now()): void {
+let lastIdleArmMs = 0;
+
+export function armIdleProbe(now: number = Date.now(), opts?: { repaint?: boolean }): void {
 	const rt = getRuntime();
-	if (rt.idleTimer) clearTimeout(rt.idleTimer);
-	const wait = Math.max(0, clock.pauseMs - (now - clock.lastSeen)) + IDLE_PROBE_EPSILON_MS;
-	rt.idleTimer = setTimeout(() => {
-		getRuntime().idleTimer = null;
-		if (!clock.idle()) return; // activity raced the probe: it re-armed itself
-		idlePauseShown = true;
-		if (workStartMs === null) stopClockTick();
-		poke();
-	}, wait);
+	const shouldRepaint = opts?.repaint ?? true;
+	const shouldRearm = !rt.idleTimer || shouldRepaint || now - lastIdleArmMs >= 1000;
+	if (shouldRearm) {
+		if (rt.idleTimer) clearTimeout(rt.idleTimer);
+		lastIdleArmMs = now;
+		const wait = Math.max(0, clock.pauseMs - (now - clock.lastSeen)) + IDLE_PROBE_EPSILON_MS;
+		const timer = setTimeout(() => {
+			getRuntime().idleTimer = null;
+			if (!clock.idle()) {
+				armIdleProbe(Date.now(), { repaint: false });
+				return;
+			}
+			idlePauseShown = true;
+			if (workStartMs === null) stopClockTick();
+			poke();
+		}, wait);
+		timer.unref?.();
+		rt.idleTimer = timer;
+	}
 	startClockTick();
-	poke();
+	if (shouldRepaint || idlePauseShown) poke();
 }
 
 /** Stop the idle machinery: the one-shot probe and the moving clock tick. */
@@ -1421,6 +1464,7 @@ export default function (pi: ExtensionAPI) {
 			usageScanLen = -1;
 			usageScanManager = undefined;
 			usageScanLeaf = undefined;
+			usageScanPriceTable = null;
 			piStatsCache = null;
 		} else {
 			currentModel = (rt.currentModel as typeof currentModel) ?? ctx.model;
@@ -2037,7 +2081,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_execution_start", async (event, ctx) => {
 		clock.tick();
-		armIdleProbe();
+		armIdleProbe(Date.now(), { repaint: false });
 		const verb = getToolWorkingMessage(event.toolName, event.args);
 		activeToolVerbs.set(event.toolCallId, verb);
 		setWorkingVerb(ctx, verb);
@@ -2045,19 +2089,18 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_execution_end", async (event, ctx) => {
 		clock.tick();
-		armIdleProbe();
+		armIdleProbe(Date.now(), { repaint: false });
 		activeToolVerbs.delete(event.toolCallId);
 		setWorkingVerb(ctx, currentToolVerb(activeToolVerbs));
-		// A finished edit/write/bash may have changed the tree (or committed it): without
-		// this, the diff stat stays frozen at the turn_start snapshot — a session that
-		// commits inside the turn shows "clean" forever. refreshGit coalesces concurrent
-		// calls (in-flight + one queued), so a burst of tool ends costs at most two runs.
-		void refreshGit(ctx.cwd).then(() => poke());
+		// Only refresh git status for tools that can modify the worktree or git state.
+		if (toolMayChangeGit(event.toolName)) {
+			void refreshGit(ctx.cwd).then(() => poke());
+		}
 	});
 
 	pi.on("message_update", async (event) => {
 		clock.tick();
-		armIdleProbe();
+		armIdleProbe(Date.now(), { repaint: false });
 		if (event.message.role === "assistant") {
 			// Timer starts lazily if message_start never fired (fragile event pairing)
 			if (assistantStartMs === null) assistantStartMs = Date.now();
@@ -2125,6 +2168,7 @@ export default function (pi: ExtensionAPI) {
 		const rt = getRuntime();
 		usageScanManager = undefined;
 		usageScanLeaf = undefined;
+		usageScanPriceTable = null;
 		piStatsCache = null;
 		stopWorkingClock();
 		stopIdleProbe();

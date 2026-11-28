@@ -292,7 +292,7 @@ function refresh(ctx: ExtensionContext, force = false): void {
 	if (allDone(s.state) && !s.expanded) scheduleHide(ctx, s);
 	else cancelHide(s);
 	if (!force && s.registered) {
-		s.tui?.requestRender(true);
+		s.tui?.requestRender(false);
 		return;
 	}
 	ctx.ui?.setWidget?.(
@@ -313,7 +313,7 @@ function refresh(ctx: ExtensionContext, force = false): void {
 				s.top = null;
 				if (allDone(s.state) && !s.expanded) scheduleHide(ctx, s);
 				else cancelHide(s);
-				s.tui?.requestRender(true);
+				s.tui?.requestRender(false);
 				return { handled: true, render: true };
 			};
 			/** Move the five-row window by `delta` rows and repaint. `top` stays absolute, so the
@@ -321,7 +321,7 @@ function refresh(ctx: ExtensionContext, force = false): void {
 			const scroll = (delta: number): void => {
 				const { start } = todoWindow(s.state, listRowsFor(process.stdout.rows), s.top);
 				s.top = start + delta;
-				s.tui?.requestRender(true);
+				s.tui?.requestRender(false);
 			};
 			const startHold = (delta: -1 | 1): void => {
 				hold.start(() => {
