@@ -484,7 +484,7 @@ test("lib/features/usage.ts self-check", async () => {
 	nav.handleInput("q");
 	assert(doneArgs.length === 3 && doneArgs[0] === true && doneArgs[1] === true && doneArgs[2] === false, "← and Esc report back, q closes");
 	assert(
-		new UsageModalComponent(fakeTheme, () => {}, () => {}, "high").render(120).some((l) => l.includes("[Esc] Back")),
+		new UsageModalComponent(fakeTheme, () => {}, () => {}, "high").render(120).some((l) => plain(l).includes("[Esc] Back")),
 		"the dashboard legend advertises Esc Back",
 	);
 

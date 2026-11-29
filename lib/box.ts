@@ -4,7 +4,7 @@
  * never loads it as an extension.
  */
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { stripAnsi, thinkingColorOf } from "./ansi.ts";
+import { softSecondaryOf, stripAnsi, thinkingColorOf } from "./ansi.ts";
 
 /** A clickable span inside rendered lines: 0-based cell columns, inclusive. */
 export interface TextSpan {
@@ -125,9 +125,32 @@ export function screenTitle(setting: string, extension = `Arnative${BRAND}`): st
 	return `${setting} - ${extension}`;
 }
 
+const KEYCAP = /\[([^\]]+)\]/g;
+
+/** Keybind legend paint, one style on every screen (skill arnative-pi §6): the brackets
+ *  are `dim`, the key glyph inside takes the accent-soft tier, labels and separators stay
+ *  `dim`. Each segment paints itself, because a `dim` wrap around the whole line would be
+ *  erased by the reset at the end of the first painted keycap. */
+export function paintKeycapLegend(
+	legend: string,
+	theme: BoxTheme | null,
+	soft: (s: string) => string,
+): string {
+	const dim = (s: string) => (theme ? theme.fg("dim", s) : s);
+	if (!theme) return legend;
+	let out = "";
+	let at = 0;
+	for (const match of legend.matchAll(KEYCAP)) {
+		out += dim(legend.slice(at, match.index)) + dim("[") + soft(match[1]!) + dim("]");
+		at = match.index + match[0].length;
+	}
+	return out + dim(legend.slice(at));
+}
+
 /** The chrome every arnative screen shares: frame, title in `accent`+bold, description in
- *  `muted`, blank, the screen's `body`, blank, legend in `dim`. One function so the screens
- *  cannot drift apart; `body` rows arrive already painted and truncated. */
+ *  `muted`, blank, the screen's `body`, blank, legend with accent-soft keycaps on `dim`.
+ *  One function so the screens cannot drift apart; `body` rows arrive already painted and
+ *  truncated. */
 export function renderScreen(
 	theme: BoxTheme | null,
 	width: number,
@@ -147,7 +170,7 @@ export function renderScreen(
 		row(""),
 		...body.map(row),
 		row(""),
-		row(text.legend.includes("\u001b[") ? text.legend : fg("dim", text.legend)),
+		row(text.legend.includes("\u001b[") ? text.legend : paintKeycapLegend(text.legend, theme, softSecondaryOf(theme))),
 		boxEdge("╰", "╯", width, border),
 	].map((l) => truncateToWidth(l, width, ""));
 }
