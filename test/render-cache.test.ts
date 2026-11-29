@@ -305,3 +305,56 @@ test("registerRenderCache drops cached frames on session_start, model_select, an
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("reuses settled prefix and returns cached frame when dynamic tail output is unchanged", () => {
+	const dir = mkdtempSync(join(tmpdir(), "arnative-rendercache-prefix-"));
+	const prevDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	resetPresetCache();
+	try {
+		initTheme();
+		setRenderCache("On");
+		clearRenderCache();
+
+		const chat = new Container();
+		const user = new UserMessageComponent("Settled prefix prompt");
+		let userRenders = 0;
+		const origUserRender = user.render.bind(user);
+		user.render = (w: number) => {
+			userRenders += 1;
+			return origUserRender(w);
+		};
+		const runningTool = new ToolExecutionComponent(
+			"bash",
+			"call_dyn",
+			{ command: "echo running" },
+			{},
+			undefined,
+			{ requestRender: () => {} } as never,
+			process.cwd(),
+		);
+		runningTool.updateResult({ content: [{ type: "text", text: "running..." }], isError: false }, true);
+
+		chat.addChild(user);
+		chat.addChild(runningTool);
+		attachChatContainer(chat);
+
+		const first = chat.render(84);
+		const second = chat.render(84);
+		assert.equal(userRenders, 1, "settled prefix rendered only once");
+		assert.equal(second, first, "unchanged dynamic tail reuses exact frame lines reference");
+
+		// Settling the tool produces a fresh frame without re-rendering the settled prefix.
+		runningTool.updateResult({ content: [{ type: "text", text: "done" }], isError: false }, false);
+		const third = chat.render(84);
+		assert.notEqual(third, first, "mutated tail produces a fresh frame");
+		assert.equal(userRenders, 1, "settled prefix stayed cached when tail settled");
+	} finally {
+		if (prevDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevDir;
+		delete (globalThis as Record<symbol, unknown>)[Symbol.for("pi-arnative.renderCache")];
+		clearRenderCache();
+		resetPresetCache();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

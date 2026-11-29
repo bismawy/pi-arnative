@@ -44,6 +44,7 @@ import {
 	isProgressBox,
 	onToolLayoutChange,
 	projectTranscriptChildren,
+	registerProgressGroupLifecycle,
 } from "./progress-group.ts";
 
 /** Stored exactly as the picker shows them; `"On"` is the default. */
@@ -86,6 +87,30 @@ interface ContainerCacheEntry {
 	mouseChildren: Array<{ component: unknown; height: number }>;
 }
 
+/**
+ * Settled-prefix + last-frame cache used while trailing children are dynamic (streaming
+ * assistant or active progress box). Reuses the settled transcript prefix via native
+ * `.slice()`, and returns `lines` directly with zero allocations when dynamic children
+ * return the same cached array reference (e.g. between 500ms progress spinner frames).
+ */
+interface DynamicFrameEntry {
+	width: number;
+	rows: number;
+	epoch: number;
+	prefixLen: number;
+	prefixHasExpanded: boolean;
+	prefixChildren: unknown[];
+	prefixMeta: ChildMeta[];
+	prefixParts: Array<readonly string[]>;
+	prefixLines: string[];
+	prefixMouseChildren: Array<{ component: unknown; height: number }>;
+	allKnownTail: boolean;
+	children: unknown[];
+	parts: Array<readonly string[]>;
+	lines: string[];
+	mouseChildren: Array<{ component: unknown; height: number }>;
+}
+
 const MAX_WIDTH_ENTRIES = 3;
 
 // Exact prototypes exclude extension subclasses with unknown render/invalidation behavior.
@@ -110,6 +135,7 @@ interface RenderCacheState {
 	versions: WeakMap<object, number>;
 	childCache: WeakMap<object, ChildCacheEntry[]>;
 	containerCache: WeakMap<object, ContainerCacheEntry[]>;
+	dynamicFrameCache: WeakMap<object, DynamicFrameEntry>;
 	/** Incremented on every cache hit/miss when needed by diagnostics/self-checks. */
 	stats: { containerHits: number; childHits: number; childRenders: number };
 }
@@ -122,10 +148,13 @@ function getCacheState(): RenderCacheState {
 			versions: new WeakMap(),
 			childCache: new WeakMap(),
 			containerCache: new WeakMap(),
+			dynamicFrameCache: new WeakMap(),
 			stats: { containerHits: 0, childHits: 0, childRenders: 0 },
 		} satisfies RenderCacheState;
 	}
-	return rt.renderCacheState as RenderCacheState;
+	const s = rt.renderCacheState as RenderCacheState;
+	if (!s.dynamicFrameCache) s.dynamicFrameCache = new WeakMap();
+	return s;
 }
 
 const renderCacheSetting = choiceSetting(RENDER_CACHE_KEY, RENDER_CACHE_CHOICES, DEFAULT_RENDER_CACHE);
@@ -411,90 +440,260 @@ function renderCachedChatContainer(
 		}
 	}
 
+	// Settled-prefix fast path when trailing children are dynamic: avoid rebuilding and
+	// re-pushing tens of thousands of settled lines on every spinner/streaming tick.
+	const prevDyn = state.dynamicFrameCache.get(container);
+	let reusedPrefix = 0;
+	if (
+		prevDyn &&
+		prevDyn.width === width &&
+		prevDyn.epoch === state.epoch &&
+		(!prevDyn.prefixHasExpanded || prevDyn.rows === rows) &&
+		prevDyn.prefixLen > 0 &&
+		prevDyn.prefixLen <= children.length
+	) {
+		let prefixClean = true;
+		for (let i = 0; i < prevDyn.prefixLen; i++) {
+			const child = children[i];
+			if (child !== prevDyn.prefixChildren[i] || !isCacheableChild(child) || isDynamicChild(child)) {
+				prefixClean = false;
+				break;
+			}
+			const cur = childMetaOf(child, state);
+			const meta = prevDyn.prefixMeta[i]!;
+			if (
+				meta.version !== cur.version ||
+				meta.interactionVersion !== cur.interactionVersion ||
+				meta.scrollOffset !== cur.scrollOffset ||
+				meta.expanded !== cur.expanded
+			) {
+				prefixClean = false;
+				break;
+			}
+		}
+		if (prefixClean) reusedPrefix = prevDyn.prefixLen;
+	}
+
+	const renderSingleChild = (
+		child: ({ render?: (w: number) => readonly string[] } & Record<string | symbol, unknown>) | null | undefined,
+	): {
+		lines: readonly string[];
+		meta: ChildMeta;
+		cacheable: boolean;
+		dynamic: boolean;
+		expanded: boolean;
+	} => {
+		if (!child || typeof child.render !== "function") {
+			return {
+				lines: [],
+				meta: { version: 0, interactionVersion: 0, scrollOffset: 0, expanded: false },
+				cacheable: true,
+				dynamic: false,
+				expanded: false,
+			};
+		}
+		if (!isProgressBox(child)) attachChildHooks(child);
+		const isObj = typeof child === "object";
+		const curMeta = childMetaOf(child, state);
+		const { version: ver, interactionVersion, scrollOffset, expanded } = curMeta;
+		const cacheable = isCacheableChild(child);
+		const dynamic = isDynamicChild(child);
+		if (!cacheable || dynamic) {
+			state.stats.childRenders += 1;
+			return { lines: child.render(width), meta: curMeta, cacheable, dynamic, expanded };
+		}
+		const hit = isObj
+			? findWidthEntry(
+					state.childCache.get(child),
+					width,
+					(entry) =>
+						entry.epoch === state.epoch &&
+						entry.version === ver &&
+						entry.interactionVersion === interactionVersion &&
+						entry.scrollOffset === scrollOffset &&
+						entry.expanded === expanded &&
+						(!expanded || entry.rows === rows),
+				)
+			: undefined;
+		if (hit) {
+			state.stats.childHits += 1;
+			return { lines: hit.lines, meta: curMeta, cacheable: true, dynamic: false, expanded };
+		}
+		state.stats.childRenders += 1;
+		const childLines = child.render(width);
+		if (isObj) {
+			putWidthEntry(
+				state.childCache,
+				child,
+				{
+					width,
+					rows,
+					epoch: state.epoch,
+					version: ver,
+					interactionVersion,
+					scrollOffset,
+					expanded,
+					lines: [...childLines],
+				},
+				(entry) =>
+					entry.epoch === state.epoch &&
+					entry.version === ver &&
+					entry.interactionVersion === interactionVersion &&
+					entry.scrollOffset === scrollOffset &&
+					entry.expanded === expanded,
+			);
+		}
+		return { lines: childLines, meta: curMeta, cacheable: true, dynamic: false, expanded };
+	};
+
+	if (reusedPrefix > 0 && prevDyn) {
+		const tailLen = children.length - reusedPrefix;
+		const tailLinesList: Array<readonly string[]> = new Array(tailLen);
+		const tailMetas: ChildMeta[] = new Array(tailLen);
+		const tailCacheable: boolean[] = new Array(tailLen);
+		const tailDynamic: boolean[] = new Array(tailLen);
+		let allTailSettled = true;
+		let allKnownTail = true;
+		let tailMatchesPrev = prevDyn.allKnownTail && children.length === prevDyn.children.length;
+		let hasExpanded = prevDyn.prefixHasExpanded;
+
+		for (let t = 0; t < tailLen; t++) {
+			const i = reusedPrefix + t;
+			const child = children[i] as { render?: (w: number) => readonly string[] } & Record<string | symbol, unknown>;
+			const res = renderSingleChild(child);
+			tailLinesList[t] = res.lines;
+			tailMetas[t] = res.meta;
+			tailCacheable[t] = res.cacheable;
+			tailDynamic[t] = res.dynamic;
+			if (res.expanded) hasExpanded = true;
+			if (!res.cacheable) allKnownTail = false;
+			if (!res.cacheable || res.dynamic) allTailSettled = false;
+			if (tailMatchesPrev && (!res.cacheable || child !== prevDyn.children[i] || res.lines !== prevDyn.parts[i])) {
+				tailMatchesPrev = false;
+			}
+		}
+
+		// Zero-allocation frame hit: settled prefix unchanged and every dynamic tail child
+		// returned the exact same cached array reference.
+		if (tailMatchesPrev && !allTailSettled) {
+			state.stats.containerHits += 1;
+			container.mouseLayout = { width, children: prevDyn.mouseChildren };
+			container.childLines = { width, children: prevDyn.children, parts: prevDyn.parts, lines: prevDyn.lines };
+			return prevDyn.lines;
+		}
+
+		const lines = prevDyn.prefixLines.slice();
+		const mouseChildren = prevDyn.prefixMouseChildren.slice();
+		const snapshot = prevDyn.prefixChildren.slice();
+		const parts = prevDyn.prefixParts.slice();
+		const childMeta = prevDyn.prefixMeta.slice();
+		let newPrefixLen = reusedPrefix;
+		let newPrefixHasExpanded = prevDyn.prefixHasExpanded;
+		let newPrefixLineCount = prevDyn.prefixLines.length;
+		let stillPrefix = true;
+
+		for (let t = 0; t < tailLen; t++) {
+			const i = reusedPrefix + t;
+			const child = children[i];
+			const childLines = tailLinesList[t]!;
+			snapshot.push(child);
+			parts.push(childLines);
+			childMeta.push(tailMetas[t]!);
+			mouseChildren.push({ component: child, height: childLines.length });
+			for (let j = 0; j < childLines.length; j++) lines.push(childLines[j]!);
+			if (stillPrefix && tailCacheable[t] && !tailDynamic[t]) {
+				newPrefixLen += 1;
+				if (tailMetas[t]!.expanded) newPrefixHasExpanded = true;
+				newPrefixLineCount += childLines.length;
+			} else {
+				stillPrefix = false;
+			}
+		}
+
+		container.mouseLayout = { width, children: mouseChildren };
+		container.childLines = { width, children: snapshot, parts, lines };
+		if (allTailSettled) {
+			state.dynamicFrameCache.delete(container);
+			putWidthEntry(
+				state.containerCache,
+				container,
+				{
+					width,
+					rows,
+					epoch: state.epoch,
+					version: containerVer,
+					hasExpanded,
+					children: snapshot,
+					childMeta,
+					parts,
+					lines,
+					mouseChildren,
+				},
+				(entry) => entry.epoch === state.epoch && entry.version === containerVer,
+			);
+		} else {
+			state.containerCache.delete(container);
+			const prefixChanged = newPrefixLen !== reusedPrefix;
+			state.dynamicFrameCache.set(container, {
+				width,
+				rows,
+				epoch: state.epoch,
+				prefixLen: newPrefixLen,
+				prefixHasExpanded: newPrefixHasExpanded,
+				prefixChildren: prefixChanged ? snapshot.slice(0, newPrefixLen) : prevDyn.prefixChildren,
+				prefixMeta: prefixChanged ? childMeta.slice(0, newPrefixLen) : prevDyn.prefixMeta,
+				prefixParts: prefixChanged ? parts.slice(0, newPrefixLen) : prevDyn.prefixParts,
+				prefixLines: prefixChanged ? lines.slice(0, newPrefixLineCount) : prevDyn.prefixLines,
+				prefixMouseChildren: prefixChanged ? mouseChildren.slice(0, newPrefixLen) : prevDyn.prefixMouseChildren,
+				allKnownTail,
+				children: snapshot,
+				parts,
+				lines,
+				mouseChildren,
+			});
+		}
+		return lines;
+	}
+
 	const lines: string[] = [];
 	const mouseChildren: Array<{ component: unknown; height: number }> = [];
 	const snapshot: unknown[] = new Array(children.length);
 	const parts: Array<readonly string[]> = new Array(children.length);
 	const childMeta: ChildMeta[] = new Array(children.length);
 	let allChildrenCacheable = true;
+	let allKnownTail = true;
 	let hasExpanded = false;
+	let prefixLen = 0;
+	let prefixHasExpanded = false;
+	let prefixLineCount = 0;
+	let stillPrefix = true;
 
 	for (let i = 0; i < children.length; i++) {
 		const child = children[i] as { render?: (w: number) => readonly string[] } & Record<string | symbol, unknown>;
 		snapshot[i] = child;
-		if (!child || typeof child.render !== "function") {
-			parts[i] = [];
-			childMeta[i] = { version: 0, interactionVersion: 0, scrollOffset: 0, expanded: false };
-			continue;
-		}
-		if (!isProgressBox(child)) attachChildHooks(child);
-
-		const isObj = typeof child === "object";
-		const curMeta = childMetaOf(child, state);
-		const { version: ver, interactionVersion, scrollOffset, expanded } = curMeta;
-		if (expanded) hasExpanded = true;
-		childMeta[i] = curMeta;
-
-		let childLines: readonly string[];
-		if (!isCacheableChild(child) || isDynamicChild(child)) {
+		const res = renderSingleChild(child);
+		childMeta[i] = res.meta;
+		if (res.expanded) hasExpanded = true;
+		if (!res.cacheable || res.dynamic) {
 			allChildrenCacheable = false;
-			state.stats.childRenders += 1;
-			childLines = child.render(width);
-		} else {
-			const hit = isObj
-				? findWidthEntry(
-						state.childCache.get(child),
-						width,
-						(entry) =>
-							entry.epoch === state.epoch &&
-							entry.version === ver &&
-							entry.interactionVersion === interactionVersion &&
-							entry.scrollOffset === scrollOffset &&
-							entry.expanded === expanded &&
-							(!expanded || entry.rows === rows),
-					)
-				: undefined;
-			if (hit) {
-				state.stats.childHits += 1;
-				childLines = hit.lines;
-			} else {
-				state.stats.childRenders += 1;
-				childLines = child.render(width);
-				if (isObj) {
-					putWidthEntry(
-						state.childCache,
-						child,
-						{
-							width,
-							rows,
-							epoch: state.epoch,
-							version: ver,
-							interactionVersion,
-							scrollOffset,
-							expanded,
-							lines: [...childLines],
-						},
-						(entry) =>
-							entry.epoch === state.epoch &&
-							entry.version === ver &&
-							entry.interactionVersion === interactionVersion &&
-							entry.scrollOffset === scrollOffset &&
-							entry.expanded === expanded,
-					);
-				}
-			}
+			stillPrefix = false;
+			if (!res.cacheable) allKnownTail = false;
+		} else if (stillPrefix) {
+			prefixLen += 1;
+			if (res.expanded) prefixHasExpanded = true;
+			prefixLineCount += res.lines.length;
 		}
-
-		parts[i] = childLines;
-		mouseChildren.push({ component: child, height: childLines.length });
-		for (let j = 0; j < childLines.length; j++) {
-			lines.push(childLines[j]!);
+		parts[i] = res.lines;
+		mouseChildren.push({ component: child, height: res.lines.length });
+		for (let j = 0; j < res.lines.length; j++) {
+			lines.push(res.lines[j]!);
 		}
 	}
 
 	container.mouseLayout = { width, children: mouseChildren };
 	container.childLines = { width, children: snapshot, parts, lines };
 	if (allChildrenCacheable) {
+		state.dynamicFrameCache.delete(container);
 		putWidthEntry(
 			state.containerCache,
 			container,
@@ -514,6 +713,27 @@ function renderCachedChatContainer(
 		);
 	} else {
 		state.containerCache.delete(container);
+		if (prefixLen > 0) {
+			state.dynamicFrameCache.set(container, {
+				width,
+				rows,
+				epoch: state.epoch,
+				prefixLen,
+				prefixHasExpanded,
+				prefixChildren: snapshot.slice(0, prefixLen),
+				prefixMeta: childMeta.slice(0, prefixLen),
+				prefixParts: parts.slice(0, prefixLen),
+				prefixLines: lines.slice(0, prefixLineCount),
+				prefixMouseChildren: mouseChildren.slice(0, prefixLen),
+				allKnownTail,
+				children: snapshot,
+				parts,
+				lines,
+				mouseChildren,
+			});
+		} else {
+			state.dynamicFrameCache.delete(container);
+		}
 	}
 	return lines;
 }
@@ -587,6 +807,7 @@ if (InteractiveMode?.prototype) {
 }
 
 export default function registerRenderCache(pi: ExtensionAPI): void {
+	registerProgressGroupLifecycle(pi);
 	pi.on("session_start", async () => {
 		clearRenderCache();
 	});
