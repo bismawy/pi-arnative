@@ -765,19 +765,22 @@ test("stays open across inter-tool gaps during an active agent run and auto-coll
 			assert.ok(plain.some((l) => l.includes("[hide]")), "box stays open in inter-tool gap before agent_end");
 			assert.ok(!plain.some((l) => l.includes("╭─ Progress ·") && l.includes("[show]")), "header does not thrash to [show] mid-run");
 
-			// Tool 2 runs and finishes -> still open.
+			// Tool 2 runs and finishes -> box AND latest phase stay expanded (do not snap shut).
 			const t2 = makeTool("bash", "delay-2", { command: "echo hi" });
 			chat.addChild(t2);
 			chat.render(88);
 			t2.updateResult({ content: [{ type: "text", text: "hi" }], isError: false, durationMs: 30 } as never, false);
 			plain = chat.render(88).map(stripAnsi);
 			assert.ok(plain.some((l) => l.includes("[hide]")), "box stays open after tool 2 finishes while agent still active");
+			assert.ok(plain.some((l) => l.includes("▾") && l.includes("echo hi")), "latest phase stays expanded after bash finishes");
+			assert.ok(plain.some((l) => l.includes("└─") && l.includes("echo hi")), "sub-tool row stays visible until agent_end delay");
 
 			// agent_end schedules delayed collapse -> still open immediately after agent_end.
 			const repaintsBeforeEnd = repaints;
 			__test.onProgressAgentEnd();
 			plain = chat.render(88).map(stripAnsi);
 			assert.ok(plain.some((l) => l.includes("[hide]")), "box stays open during post-agent_end delay");
+			assert.ok(plain.some((l) => l.includes("└─") && l.includes("echo hi")), "latest phase stays expanded during post-agent_end delay");
 
 			// After delay elapses -> auto-collapses once and requests repaint.
 			await new Promise((r) => setTimeout(r, 70));
@@ -786,6 +789,24 @@ test("stays open across inter-tool gaps during an active agent run and auto-coll
 			assert.ok(
 				plain.some((l) => l.includes("╭─ Progress ·") && l.includes("[show]")),
 				"box auto-collapses after post-agent_end delay",
+			);
+
+			// Fast tool that finishes before any render frame still opens via tool_execution_start tracking.
+			const chatFast = new Container();
+			attachChatContainer(chatFast);
+			__test.onProgressAgentStart();
+			__test.onProgressToolStart("fast-1");
+			const fastTool = makeTool("bash", "fast-1", { command: "echo fast" }, { text: "fast", durationMs: 4 });
+			chatFast.addChild(fastTool);
+			plain = chatFast.render(88).map(stripAnsi);
+			assert.ok(plain.some((l) => l.includes("[hide]")), "fast tool box opens even when finished before first frame");
+			assert.ok(plain.some((l) => l.includes("└─") && l.includes("echo fast")), "fast tool phase stays expanded");
+			__test.onProgressAgentEnd();
+			await new Promise((r) => setTimeout(r, 70));
+			plain = chatFast.render(88).map(stripAnsi);
+			assert.ok(
+				plain.some((l) => l.includes("╭─ Progress ·") && l.includes("[show]")),
+				"fast tool box auto-collapses after post-agent_end delay",
 			);
 		} finally {
 			__test.onProgressSessionReset();

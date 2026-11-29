@@ -813,16 +813,21 @@ export class TurnProgressBoxComponent {
 	update(items: (AssistantLike | ToolLike)[], requestRender?: () => void): void {
 		this.items = items;
 		if (requestRender) this.requestRender = requestRender;
-		if (agentTurnActive && this.hasRunningTool()) {
-			this.state.autoHoldOpen = true;
+		if (agentTurnActive && this.hasLiveRunTool() && this.state.boxExpanded === undefined) {
+			if (!this.state.autoHoldOpen) {
+				this.state.autoHoldOpen = true;
+				this.state.interactionVersion += 1;
+			}
 			liveRunBoxes.add(this);
 			cancelAutoCollapse(this);
 		}
 	}
 
-	private hasRunningTool(): boolean {
+	private hasLiveRunTool(): boolean {
 		for (const item of this.items) {
-			if (isToolComponent(item) && !item.hideComponent && (item.isPartial || !item.result)) return true;
+			if (!isToolComponent(item) || item.hideComponent) continue;
+			if (item.isPartial || !item.result) return true;
+			if (item.toolCallId && liveRunToolCallIds.has(item.toolCallId)) return true;
 		}
 		return false;
 	}
@@ -832,7 +837,7 @@ export class TurnProgressBoxComponent {
 		if (this.state.boxExpanded !== undefined || !this.state.autoHoldOpen) return;
 		const finish = () => {
 			pendingCollapseTimers.delete(this);
-			if (agentTurnActive && this.hasRunningTool()) return;
+			if (agentTurnActive && this.hasLiveRunTool()) return;
 			this.state.autoHoldOpen = false;
 			if (this.state.boxExpanded === undefined) {
 				this.bumpAndRequestRender();
@@ -913,10 +918,13 @@ export class TurnProgressBoxComponent {
 		return sig;
 	}
 
-	private isPhaseExpanded(phase: ProgressPhase, index: number): boolean {
+	private isPhaseExpanded(phase: ProgressPhase, index: number, totalPhases: number): boolean {
 		if (this.state.phaseOverrides.has(index)) return this.state.phaseOverrides.get(index)!;
 		if (this.state.allOverride !== undefined) return this.state.allOverride;
 		if (phase.running || phase.hasError) return true;
+		// Keep the latest phase open across inter-tool gaps and the post-agent_end grace delay
+		// so finished steps do not snap shut before the whole box collapses.
+		if (Boolean(this.state.autoHoldOpen) && index === totalPhases - 1) return true;
 		if (phase.tools.some((t) => this.isDetailOpen(t))) return true;
 		return false;
 	}
@@ -987,12 +995,12 @@ export class TurnProgressBoxComponent {
 			if (p.running) anyRunning = true;
 		}
 
-		if (anyRunning && agentTurnActive) {
+		if (anyRunning && agentTurnActive && this.state.boxExpanded === undefined) {
 			this.state.autoHoldOpen = true;
 			liveRunBoxes.add(this);
 			cancelAutoCollapse(this);
 		}
-		const expandedFlags = phases.map((p, i) => this.isPhaseExpanded(p, i));
+		const expandedFlags = phases.map((p, i) => this.isPhaseExpanded(p, i, phases.length));
 		const allExpanded = expandedFlags.every(Boolean);
 		const boxExpanded = this.state.boxExpanded ?? (anyRunning || Boolean(this.state.autoHoldOpen));
 
@@ -1304,9 +1312,10 @@ export class TurnProgressBoxComponent {
 	}
 
 	private togglePhase(hit: RenderedHitMap, hitPhase: HitPhaseRow): boolean {
-		const phase = buildPhases(this.items)[hitPhase.phaseIndex];
+		const phases = buildPhases(this.items);
+		const phase = phases[hitPhase.phaseIndex];
 		if (!phase) return false;
-		const nextExp = !this.isPhaseExpanded(phase, hitPhase.phaseIndex);
+		const nextExp = !this.isPhaseExpanded(phase, hitPhase.phaseIndex, phases.length);
 		const clickedBodyRow = hit.scrollOffset + (hitPhase.row - 2);
 		if (nextExp && clickedBodyRow > hit.scrollOffset + Math.max(1, hit.maxBody - 3)) {
 			this.state.scrollOffset = Math.max(hit.scrollOffset, clickedBodyRow - Math.max(1, hit.maxBody - 4));
@@ -1472,6 +1481,7 @@ const moduleBoxes = new WeakMap<object, TurnProgressBoxComponent>();
 const DEFAULT_AUTO_COLLAPSE_DELAY_MS = 3000;
 let autoCollapseDelayMs = DEFAULT_AUTO_COLLAPSE_DELAY_MS;
 let agentTurnActive = false;
+const liveRunToolCallIds = new Set<string>();
 const liveRunBoxes = new Set<TurnProgressBoxComponent>();
 const pendingCollapseTimers = new Map<TurnProgressBoxComponent, ReturnType<typeof setTimeout>>();
 
@@ -1491,10 +1501,17 @@ function clearAllAutoCollapseTimers(): void {
 
 export function onProgressAgentStart(): void {
 	agentTurnActive = true;
+	liveRunToolCallIds.clear();
+}
+
+export function onProgressToolStart(toolCallId?: string): void {
+	agentTurnActive = true;
+	if (toolCallId) liveRunToolCallIds.add(toolCallId);
 }
 
 export function onProgressAgentEnd(): void {
 	agentTurnActive = false;
+	liveRunToolCallIds.clear();
 	const boxes = [...liveRunBoxes];
 	liveRunBoxes.clear();
 	for (const box of boxes) {
@@ -1504,12 +1521,16 @@ export function onProgressAgentEnd(): void {
 
 export function onProgressSessionReset(): void {
 	agentTurnActive = false;
+	liveRunToolCallIds.clear();
 	clearAllAutoCollapseTimers();
 }
 
 export function registerProgressGroupLifecycle(pi: ExtensionAPI): void {
 	pi.on("agent_start", async () => {
 		onProgressAgentStart();
+	});
+	pi.on("tool_execution_start", async (event) => {
+		onProgressToolStart((event as { toolCallId?: string } | undefined)?.toolCallId);
 	});
 	pi.on("agent_end", async () => {
 		onProgressAgentEnd();
@@ -1661,6 +1682,7 @@ export const __test = {
 	countDiffStats,
 	heuristicPhaseTitle,
 	onProgressAgentStart,
+	onProgressToolStart,
 	onProgressAgentEnd,
 	onProgressSessionReset,
 	setAutoCollapseDelayMs(ms: number) {
