@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-11-30
+
 ### Changed
 - **Keybind legends paint their keycaps on the accent-soft tier.** Every arnative screen legend now renders dim brackets around each key (`[Enter]`, `[Esc]`, `[↑↓]`) with the key glyph inside taking the accent-soft tier (derived from `borderAccent`, the same hue as the footer labels) while labels and separators stay dim, replacing the flat-dim legend. Legends that arrive pre-styled (the models picker's picked count, the usage reset question) still render verbatim (`lib/box.ts`, `test/self-checks/lib-box.test.ts`, `test/self-checks/feature-usage.test.ts`).
 
