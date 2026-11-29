@@ -45,6 +45,18 @@ test("lib/box.ts self-check", async () => {
 	// verbatim: no dim wrap that would mute the accent and leak a reset into the tail.
 	const styled = renderScreen(th, 60, { title: "t", description: "d", legend: "<accent>34/44 picked</accent><dim> · keys</dim>" }, []);
 	assert(styled[styled.length - 2]!.includes("<accent>34/44 picked</accent>"), "a pre-styled legend renders verbatim");
+	// A plain legend paints its keycaps on the accent-soft tier: dim brackets around the key
+	// glyph, dim labels and separators (skill arnative-pi §6 keybind legend rule). The tagged
+	// theme has no `colors`/`style`, so the soft painter degrades to muted — the structure
+	// (bracket split, per-segment paint) is what this pins. The tagged theme accepts any token,
+	// so the soft probe resolves `accentSoft` directly — the same path a pi ≤1.1.0 theme takes.
+	const keycapRow = renderScreen(taggedBox, 200, { title: "t", description: "d", legend: "[↑↓] Move  [Enter] Select  [Esc] Close" }, []);
+	const keycapLegend = keycapRow[keycapRow.length - 2]!;
+	assert(keycapLegend.includes("<dim>[</><accentSoft>↑↓</><dim>]"), "dim brackets frame a keycap and the glyph takes the soft tier");
+	assert(keycapLegend.includes("<dim>]</><dim> Select"), "the action after the key stays dim");
+	assert(!keycapLegend.includes("<dim>[↑↓]"), "the whole keycap is never flat dim");
+	const nullLegend = renderScreen(null, 40, { title: "t", description: "d", legend: "[Esc] Close" }, []);
+	assert(nullLegend[nullLegend.length - 2]!.includes("[Esc] Close"), "a null theme keeps the legend plain");
 	// The header copy is longer than a narrow terminal: the wall must win over the text.
 	const longCopy = "Selection previews live — arnative themes only (all themes: /settings → Theme).";
 	for (const w of [40, 50, 56, 60]) {
