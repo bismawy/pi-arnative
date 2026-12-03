@@ -629,18 +629,25 @@ test("lib/features/tools.ts self-check", async () => {
 		resetPresetCache();
 		try {
 			const openedIsolated = minRender("edit", { path: "README.md" }, diffRes, true);
-			assert(openedIsolated.some((l) => l.includes("Before") && l.includes("│") && l.includes("After")), "edit: expanded view shows Before | After header");
+			assert(openedIsolated.some((l) => l.includes("Before") && l.includes("-1") && l.includes("│") && l.includes("After") && l.includes("+1")), "edit: expanded view shows Before -M | After +N header");
 			assert(openedIsolated.some((l) => l.includes("─┼─")), "edit: expanded view shows header separator");
 			assert(openedIsolated.some((l) => l.includes("old") && !l.includes("-old") && l.includes("│") && l.includes("new") && !l.includes("+new")), "edit: expanded view pairs old and new without +/- prefix");
 			const intraRes = { content: [{ type: "text", text: "ok" }], details: { diff: "-const x = 1;\n+const x = 2;" } };
 			const intraLines = formatEditDiff(intraRes, th, 70);
 			assert(intraLines.some((l) => l.includes("const x = \x1b[7m1\x1b[27m;") && l.includes("const x = \x1b[7m2\x1b[27m;")), "edit: intra-line diff highlights only changed tokens");
+			const numberedRes = { content: [{ type: "text", text: "ok" }], details: { diff: "- 10 const x = 1;\n+ 12 const x = 2;\n...\n  20 const longValue = 'abcdefghijklmnopqrstuvwxyz';" } };
+			const numberedLines = formatEditDiff(numberedRes, th, 70);
+			assert(!numberedLines.some((l) => l.includes("\x1b[7m10\x1b[27m") || l.includes("\x1b[7m12\x1b[27m")), "edit: line-number gutter stays dim and is never inverse-highlighted");
+			assert(numberedLines.some((l) => l.includes("const x = \x1b[7m1\x1b[27m;") && l.includes("const x = \x1b[7m2\x1b[27m;")), "edit: numbered diff still highlights changed code tokens");
+			assert(numberedLines.some((l) => stripAnsi(l).includes("···") && stripAnsi(l).includes("│")), "edit: elided hunk separator preserves vertical split rail");
+			const wrappedRows = numberedLines.map(stripAnsi).filter((l) => l.includes("stuvwxyz"));
+			assert(wrappedRows.length > 0 && wrappedRows.every((l) => l.startsWith("    ")), "edit: wrapped continuation line aligns under code column, not line number");
 			const pureAdd = minRender("edit", { path: "README.md" }, { content: [{ type: "text", text: "ok" }], details: { diff: "+ 10 added\n  11 ctx" } }, true);
 			assert(pureAdd.some((l) => /^\│\s+\│\s+10 added/.test(l)), "edit: pure addition leaves Before column blank and strips +");
 			assert(pureAdd.some((l) => l.includes("11 ctx") && l.indexOf("11 ctx") !== l.lastIndexOf("11 ctx")), "edit: context line appears in both columns");
 			assert(pureAdd.every((l) => visibleWidth(l) === 74), "edit: side-by-side rows keep exact box width");
-			const narrow = formatEditDiff(diffRes, th, 40);
-			assert(!narrow.some((l) => l.includes("Before") && l.includes("After")), "edit: narrow width falls back to unified diff");
+			const narrow = formatEditDiff(diffRes, th, 56);
+			assert(!narrow.some((l) => l.includes("Before") && l.includes("After")), "edit: narrow width (< 64) falls back to unified diff");
 			setEditDiff("Unified");
 			const liveUnified = minRender("edit", { path: "README.md" }, diffRes, true);
 			assert(!liveUnified.some((l) => l.includes("Before") && l.includes("After")), "edit: setEditDiff('Unified') switches immediately");
@@ -825,22 +832,29 @@ test("lib/features/tools.ts self-check", async () => {
 			const longBox: any = new ToolExecutionComponent("bash", "9", { command: "seq 20" }, {}, {}, { requestRender() {} }, cwd);
 			longBox.updateResult({ content: [{ type: "text", text: longText }], details: {} }, false);
 			longBox.setExpanded(true);
-			const topView = (longBox.render(60) as string[]).map(stripAnsi);
-			assert(topView.length === maxBody + 3, `expanded long box caps height to ${maxBody + 3} lines`);
-			assert(!topView[0]!.includes("↑") && topView[topView.length - 1]!.includes("↓ 12 more"), "top of expanded box shows only ↓ N more");
-			const [downBtn] = textSpans(longBox.render(60) as string[], "↓ 12 more");
-			assert(downBtn !== undefined, "↓ N more is clickable on bottom border");
-			click(longBox, downBtn!.row, downBtn!.start);
-			const midView = (longBox.render(60) as string[]).map(stripAnsi);
-			assert(midView[0]!.includes("↑ 4 more") && midView[midView.length - 1]!.includes("↓ 8 more"), "clicking ↓ N more scrolls body down");
-			assert(midView.some((l) => l.includes("line 4")) && !midView.some((l) => l.includes("󱞩 line 1")), "scrolled viewport hides scrolled-past rows");
-			const [upBtn] = textSpans(longBox.render(60) as string[], "↑ 4 more");
-			assert(upBtn !== undefined, "↑ N more is clickable on top border");
-			click(longBox, upBtn!.row, upBtn!.start);
-			const backView = (longBox.render(60) as string[]).map(stripAnsi);
-			assert(!backView[0]!.includes("↑") && backView.some((l) => l.includes("line 1")), "clicking ↑ N more scrolls back to top");
+			const fullView = (longBox.render(60) as string[]).map(stripAnsi);
+			assert(!fullView.some((l) => /[↑↓] \d+ more/.test(l)), "expanded bash box renders full output without ↑/↓ N more");
+			assert(fullView.some((l) => l.includes("line 1")) && fullView.some((l) => l.includes("line 20")), "expanded bash box keeps first and last lines visible");
+			const botRow = fullView.length - 1;
+			assert(fullView[botRow]!.includes("[hide]"), "tall expanded bash box adds bottom-border [hide]");
+			const [botHide] = textSpans([longBox.render(60)[botRow]!], "[hide]");
+			assert(botHide !== undefined, "bottom-border [hide] span is measurable");
+			assert(Math.abs(botHide!.start - Math.floor((60 - 6) / 2)) <= 1, "bottom-border [hide] is centered");
+			click(longBox, botRow, botHide!.start);
+			assert(longBox.expanded === false, "clicking bottom-border [hide] collapses tall tool box");
 			const edge = paintScrollEdge("\x1b[48;2;10;20;30m\x1b[2m╭──────────╮\x1b[39m\x1b[49m", "\u256d", "\u256e", "\u2191 1 more", 24, (t) => `<bdr>${t}</bdr>`, (t) => `<pri>${t}</pri>`);
 			assert(edge.startsWith("\x1b[48;2;10;20;30m") && edge.endsWith("\x1b[49m") && edge.includes("<pri>↑ 1 more</pri>"), "scroll edge preserves background and paints N more in primary");
+
+			// Expanded code-change tools (`edit`, `write`, or diff results) render completely without ↑/↓ N more clipping.
+			const regEdit: Record<string, any> = {};
+			arnativeTools({ registerTool: (t: any) => { regEdit[t.name] = t; }, registerToolRenderer: () => {}, on: () => {} } as any);
+			const diffLines = Array.from({ length: 18 }, (_, i) => `+${i + 1} added line ${i + 1}`).join("\n");
+			const editBox: any = new ToolExecutionComponent("edit", "10", { path: "src/app.ts" }, {}, regEdit.edit, { requestRender() {} }, cwd);
+			editBox.updateResult({ content: [{ type: "text", text: "ok" }], details: { diff: diffLines } }, false);
+			editBox.setExpanded(true);
+			const editView = (editBox.render(80) as string[]).map(stripAnsi);
+			assert(!editView.some((l) => /[↑↓] \d+ more/.test(l)), "expanded edit box renders full diff without ↑/↓ N more");
+			assert(editView.some((l) => l.includes("added line 1")) && editView.some((l) => l.includes("added line 18")), "expanded edit box keeps first and last diff lines visible");
 		} finally {
 			Object.defineProperty(process.stdout, "rows", { value: prevRows, configurable: true });
 		}

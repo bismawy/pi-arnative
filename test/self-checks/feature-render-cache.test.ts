@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { RENDER_CACHE_KEY, loadChoice, resetPresetCache } from "../../lib/preset-store.ts";
 import { RENDER_CACHE_CHOICES, activeRenderCache, setRenderCache, attachChatContainer, type ChatContainerLike, __test } from "../../lib/features/render-cache.ts";
 
-const { RENDER_CACHE_CONFIG_KEY, SCROLL_OFFSET_KEY } = __test;
+const { RENDER_CACHE_CONFIG_KEY } = __test;
 
 test("lib/features/render-cache.ts self-check", async () => {
 	const fixture = mkdtempSync(join(tmpdir(), "arnative-rendercache-"));
@@ -116,16 +116,11 @@ test("lib/features/render-cache.ts self-check", async () => {
 	assert(out6Input.join(",") === "edited:x@100,streaming@100", "handleInput invalidates mutated child");
 	assert(c1.renders === 4 && c2.renders === 4, "handleInput did not invalidate sibling");
 
-	// Tool box scroll-offset change invalidates without explicit invalidate().
-	c2[SCROLL_OFFSET_KEY] = 5;
-	container.render(100);
-	assert(c1.renders === 4 && c2.renders === 5, "scrollOffset change invalidates that tool box");
-
 	// Off mode disables caching completely.
 	setRenderCache("Off");
 	container.render(100);
 	container.render(100);
-	assert(c1.renders === 6 && c2.renders === 7, "Off mode renders directly every frame");
+	assert(c1.renders === 6 && c2.renders === 6, "Off mode renders directly every frame");
 	setRenderCache("On");
 
 	rmSync(fixture, { recursive: true, force: true });

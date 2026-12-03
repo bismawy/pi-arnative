@@ -28,8 +28,6 @@ import { getRuntime } from "../lib/runtime.ts";
 
 const PATCHED = Symbol.for("pi-arnative.patchedMethod");
 const ORIGINALS = Symbol.for("pi-arnative.protoOriginals");
-const SCROLL_HOLD_KEY = Symbol.for("pi-arnative.toolBoxScrollHold");
-const SCROLL_OFFSET_KEY = Symbol.for("pi-arnative.toolBoxScrollOffset");
 
 test("InteractiveMode hook reinstalls cleanly across /reload", async () => {
 	await import("../lib/features/render-cache.ts?rc=1");
@@ -214,12 +212,6 @@ test("dynamic thinking animation and tool scroll-hold bypass cache cleanly", () 
 	assert.equal(isDynamicChild(msg), true, "active thinking animation bypasses cache");
 	active.delete(msg);
 	assert.equal(isDynamicChild(msg), false, "finished thinking settles");
-
-	msg[SCROLL_HOLD_KEY] = { delay: 1 };
-	assert.equal(isDynamicChild(msg), true, "active tool scroll-hold bypasses cache");
-	msg[SCROLL_HOLD_KEY] = undefined;
-	msg[SCROLL_OFFSET_KEY] = 3;
-	assert.equal(isDynamicChild(msg), false, "released scroll-hold settles at new offset");
 
 	rt.thinkingLabelState = prevThinking;
 });

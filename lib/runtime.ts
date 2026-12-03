@@ -11,10 +11,6 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 const RUNTIME_KEY = Symbol.for("pi-arnative.runtime");
 
-// Per-component instance tags shared across `tools.ts` and `render-cache.ts`.
-export const TOOL_BOX_SCROLL_HOLD_KEY = Symbol.for("pi-arnative.toolBoxScrollHold");
-export const TOOL_BOX_SCROLL_OFFSET_KEY = Symbol.for("pi-arnative.toolBoxScrollOffset");
-
 export interface ActiveClockSnapshot {
 	active: number;
 	runStarted: number;

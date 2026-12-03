@@ -25,6 +25,7 @@ import {
 	clearRenderCache,
 	setRenderCache,
 } from "../lib/features/render-cache.ts";
+import { activeEditDiff, formatEditDiff, setEditDiff } from "../lib/edit-diff.ts";
 import {
 	__test,
 	activeToolLayout,
@@ -811,6 +812,151 @@ test("stays open across inter-tool gaps during an active agent run and auto-coll
 		} finally {
 			__test.onProgressSessionReset();
 			__test.setAutoCollapseDelayMs(__test.DEFAULT_AUTO_COLLAPSE_DELAY_MS);
+		}
+	});
+});
+
+test("expanded edit diff inside Progress renders completely while step list stays capped", () => {
+	const prevRows = process.stdout.rows;
+	Object.defineProperty(process.stdout, "rows", { value: 28, configurable: true });
+	try {
+		withEnv(() => {
+			const chat = new Container();
+			attachChatContainer(chat);
+			const diffBody = Array.from({ length: 16 }, (_, i) => `+${i + 1} diff line ${i + 1}`);
+			const r1 = makeTool("read", "u-1", { path: "SKILL.md" }, { text: "ok", durationMs: 12 });
+			const e1 = makeTool("edit", "u-2", { path: "SKILL.md" }, { diff: "+1 a\n-1 b", durationMs: 27 });
+			const e2 = makeTool("edit", "u-3", { path: "CHANGELOG.md" }, { diff: diffBody.join("\n"), durationMs: 16 });
+			e2.render = () => ["╭─ edit CHANGELOG.md ─╮", ...diffBody.map((l) => `│ ${l} │`), "╰────────────────────╯"];
+			chat.addChild(r1);
+			chat.addChild(e1);
+			chat.addChild(e2);
+
+			// Open box and expand the Updated phase + edit CHANGELOG.md detail.
+			let lines = chat.render(96);
+			let plain = lines.map(stripAnsi);
+			const openRow = plain.findIndex((l) => l.includes("╭─ Progress ·") && l.includes("[show]"));
+			assert.ok(openRow >= 0, "collapsed Progress box header has [show]");
+			const showCol = plain[openRow]!.lastIndexOf("[show]");
+			assert.ok(chat.handleMouse(mouseAt("press", showCol + 2, openRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", showCol + 2, openRow, 96, lines.length));
+
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			const editPhaseRow = plain.findIndex((l) => l.includes("Updated 2 files"));
+			assert.ok(editPhaseRow >= 0, "Updated 2 files phase is visible");
+			assert.ok(chat.handleMouse(mouseAt("press", 4, editPhaseRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", 4, editPhaseRow, 96, lines.length));
+
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			const changelogRow = plain.findIndex((l) => l.includes("CHANGELOG.md"));
+			assert.ok(changelogRow >= 0, "CHANGELOG.md tool row is visible");
+			const changelogShowCol = plain[changelogRow]!.lastIndexOf("[show]");
+			assert.ok(chat.handleMouse(mouseAt("press", changelogShowCol + 2, changelogRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", changelogShowCol + 2, changelogRow, 96, lines.length));
+
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			assert.ok(!plain.some((l) => /[↑↓] \d+ more/.test(l)), "open edit diff is not clipped by Progress ↑/↓ N more");
+			assert.ok(plain.some((l) => l.includes("diff line 1")), "first diff line is visible");
+			assert.ok(plain.some((l) => l.includes("diff line 16")), "last diff line is visible");
+
+			// Non-edit tools (e.g. ffgrep) opened via [show] also render completely without Progress clipping.
+			const grepLines = Array.from({ length: 14 }, (_, i) => `${i + 1}: match line ${i + 1}`);
+			const g1 = makeTool("ffgrep", "u-4", { pattern: "show", path: "test/progress-group.test.ts" }, { text: grepLines.join("\n"), durationMs: 4 });
+			g1.render = () => ["╭─ ffgrep /show/ ─╮", ...grepLines.map((l) => `│ ${l} │`), "╰────────────────╯"];
+			chat.addChild(g1);
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			const grepPhaseRow = plain.findLastIndex((l) => l.includes("▸"));
+			assert.ok(grepPhaseRow >= 0, "ffgrep phase row is visible");
+			assert.ok(chat.handleMouse(mouseAt("press", 4, grepPhaseRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", 4, grepPhaseRow, 96, lines.length));
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			const grepRow = plain.findIndex((l) => l.includes("ffgrep"));
+			assert.ok(grepRow >= 0, "ffgrep tool row is visible");
+			const grepShowCol = plain[grepRow]!.lastIndexOf("[show]");
+			assert.ok(chat.handleMouse(mouseAt("press", grepShowCol + 2, grepRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", grepShowCol + 2, grepRow, 96, lines.length));
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			assert.ok(!plain.some((l) => /[↑↓] \d+ more/.test(l)), "open ffgrep detail is not clipped by Progress ↑/↓ N more");
+			assert.ok(plain.some((l) => l.includes("1: match line 1")), "first ffgrep result line is visible");
+			assert.ok(plain.some((l) => l.includes("14: match line 14")), "last ffgrep result line is visible");
+
+			// Tall Progress box renders a clickable centered bottom-border [hide] that collapses the box.
+			const botRow = plain.length - 1;
+			assert.ok(plain[botRow]!.includes("[hide]"), "tall Progress box shows bottom-border [hide]");
+			const botHideCol = plain[botRow]!.lastIndexOf("[hide]");
+			assert.ok(Math.abs(botHideCol - Math.floor((96 - 6) / 2)) <= 1, "tall Progress box centers bottom-border [hide]");
+			assert.ok(chat.handleMouse(mouseAt("press", botHideCol + 2, botRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", botHideCol + 2, botRow, 96, lines.length));
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			assert.ok(
+				plain.some((l) => l.includes("╭─ Progress ·") && l.includes("[show]")),
+				"clicking bottom-border [hide] collapses tall Progress box",
+			);
+		});
+	} finally {
+		Object.defineProperty(process.stdout, "rows", { value: prevRows, configurable: true });
+	}
+});
+
+test("setEditDiff switches Split and Unified live inside Progress without /reload", () => {
+	withEnv(() => {
+		const prevDiffMode = activeEditDiff();
+		try {
+			setEditDiff("Split");
+			const chat = new Container();
+			attachChatContainer(chat);
+			const diffText = "- 10 const a = 1;\n+ 10 const a = 2;";
+			const th = { fg: (_c: string, s: string) => s };
+			const e1 = makeTool("edit", "live-diff-1", { path: "src/app.ts" }, { diff: diffText, durationMs: 12 });
+			e1.render = (w: number) => formatEditDiff(e1.result as { details?: { diff?: string } }, th, Math.max(20, w - 4));
+			chat.addChild(e1);
+
+			// Open box, expand Updated phase, and open edit [show].
+			let lines = chat.render(96);
+			let plain = lines.map(stripAnsi);
+			const openRow = plain.findIndex((l) => l.includes("╭─ Progress ·") && l.includes("[show]"));
+			const showCol = plain[openRow]!.lastIndexOf("[show]");
+			assert.ok(chat.handleMouse(mouseAt("press", showCol + 2, openRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", showCol + 2, openRow, 96, lines.length));
+
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			const phaseRow = plain.findIndex((l) => l.includes("Updated"));
+			assert.ok(chat.handleMouse(mouseAt("press", 4, phaseRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", 4, phaseRow, 96, lines.length));
+
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			const toolRow = plain.findIndex((l) => l.includes("src/app.ts"));
+			const toolShowCol = plain[toolRow]!.lastIndexOf("[show]");
+			assert.ok(chat.handleMouse(mouseAt("press", toolShowCol + 2, toolRow, 96, lines.length)));
+			chat.handleMouse(mouseAt("release", toolShowCol + 2, toolRow, 96, lines.length));
+
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			assert.ok(plain.some((l) => l.includes("Before") && l.includes("After")), "initial render uses Split layout");
+
+			// Live switch to Unified without reload or mouse click.
+			setEditDiff("Unified");
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			assert.ok(!plain.some((l) => l.includes("Before") && l.includes("After")), "setEditDiff('Unified') updates Progress live");
+			assert.ok(plain.some((l) => l.includes("- 10 const a = 1;")), "Unified diff renders immediately inside Progress");
+
+			// Live switch back to Split without reload.
+			setEditDiff("Split");
+			lines = chat.render(96);
+			plain = lines.map(stripAnsi);
+			assert.ok(plain.some((l) => l.includes("Before") && l.includes("After")), "setEditDiff('Split') switches back live");
+		} finally {
+			setEditDiff(prevDiffMode);
 		}
 	});
 });
