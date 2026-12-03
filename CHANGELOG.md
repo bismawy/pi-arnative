@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-03
+
 ### Changed
 - **Show full tool results when `[show]` is expanded, with a bottom-border `[hide]` on tall boxes.** Opened tool boxes now render in full without the 6 to 12 line `↑`/`↓ N more` height cap, `Progress` adds open tool detail height to its viewport budget while keeping tall step lists scrollable, and expanded boxes taller than the terminal add a clickable `[hide]` on the bottom border (`lib/features/tools.ts`, `lib/features/progress-group.ts`, `lib/features/render-cache.ts`, `lib/runtime.ts`, `test/self-checks/feature-tools.test.ts`, `test/progress-group.test.ts`).
 - **Cleaner Split edit diff layout.** Split diffs now show `-M` / `+N` counts in the `Before` / `After` headers, keep line-number gutters dimmed outside intra-line token highlights, align wrapped continuation rows under the code column, keep the vertical divider unbroken across `...` and hunk headers, and fall back to Unified below 64 columns (`lib/edit-diff.ts`, `test/self-checks/feature-tools.test.ts`).
