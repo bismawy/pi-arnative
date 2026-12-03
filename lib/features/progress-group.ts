@@ -19,7 +19,7 @@ import { boxRow, createHoldRepeat, inSpans, type BoxTheme, type HoldRepeat, type
 import { chatboxPrimaryPaint } from "../chatbox.ts";
 import { patchOnce } from "../patch.ts";
 import { TOOL_LAYOUT_KEY, choiceSetting } from "../preset-store.ts";
-import { expandedBoxBodyLimit, fmtMs, getToolTiming, paintScrollEdge, shortPath, spinIcon } from "./tools.ts";
+import { activeEditDiff, expandedBoxBodyLimit, fmtMs, getToolTiming, shortPath, spinIcon, tallBoxBottomHideThreshold, type EditDiffMode } from "./tools.ts";
 
 export type ToolLayoutMode = "Grouped" | "Classic";
 export const TOOL_LAYOUT_CHOICES: readonly ToolLayoutMode[] = ["Grouped", "Classic"];
@@ -249,8 +249,6 @@ function isSilentIntermediateAssistant(child: unknown): child is AssistantLike {
 const TEST_TOOL_MARKER = Symbol.for("pi-arnative.testTool");
 const TEST_ASSISTANT_MARKER = Symbol.for("pi-arnative.testAssistant");
 const PROGRESS_BOX_MARKER = Symbol.for("pi-arnative.turnProgressBox");
-const SCROLL_HOLD_KEY = Symbol.for("pi-arnative.toolBoxScrollHold");
-const SCROLL_OFFSET_KEY = Symbol.for("pi-arnative.toolBoxScrollOffset");
 
 export function isProgressBox(child: unknown): child is TurnProgressBoxComponent {
 	return Boolean(child && typeof child === "object" && (child as Record<symbol, unknown>)[PROGRESS_BOX_MARKER] === true);
@@ -714,8 +712,20 @@ function renderTopBorder(
 	return truncateToWidth(raw, width, "");
 }
 
-function renderBottomBorder(width: number, dim: (s: string) => string): string {
-	return dim(`╰${"─".repeat(Math.max(0, width - 2))}╯`);
+function renderBottomBorder(
+	width: number,
+	dim: (s: string) => string,
+	centerStyled = "",
+): string {
+	const plain = dim(`╰${"─".repeat(Math.max(0, width - 2))}╯`);
+	if (width < 6 || !centerStyled) return plain;
+	const inner = width - 2;
+	const labelW = visibleWidth(centerStyled);
+	if (inner < labelW + 4) return plain;
+	const totalDashes = inner - (labelW + 2);
+	const leftDashes = Math.floor(totalDashes / 2);
+	const rightDashes = totalDashes - leftDashes;
+	return `${dim(`╰${"─".repeat(leftDashes)} `)}${centerStyled}${dim(` ${"─".repeat(rightDashes)}╯`)}`;
 }
 
 function frameRowExact(content: string, dim: (s: string) => string): string {
@@ -763,11 +773,13 @@ export class TurnProgressBoxComponent {
 	private requestRender?: () => void;
 	private detailRenderCache = new WeakMap<
 		object,
-		{ width: number; result: unknown; expanded: boolean; scrollOffset: number; lines: string[] }
+		{ width: number; result: unknown; expanded: boolean; editDiff: EditDiffMode; lines: string[] }
 	>();
 	private frameCache: {
 		width: number;
 		maxBody: number;
+		bottomHideThreshold: number;
+		editDiff: EditDiffMode;
 		theme: unknown;
 		spin: string;
 		interactionVersion: number;
@@ -865,25 +877,15 @@ export class TurnProgressBoxComponent {
 		for (const item of this.items) {
 			if (isToolComponent(item)) {
 				if (item.isPartial || !item.result) return true;
-				if ((item as unknown as Record<symbol, unknown>)[SCROLL_HOLD_KEY] !== undefined) return true;
 			}
 			if (isIntermediateAssistant(item) && item.isStreaming) return true;
 		}
 		return false;
 	}
 
-	/** 32-bit FNV-1a scroll offset hash across the box viewport and contained tools so render-cache detects scroll ticks at any turn length. */
+	/** Current box viewport scroll offset so render-cache detects scroll ticks. */
 	getScrollSignature(): number {
-		let sig = 0x811c9dc5 | 0;
-		const ownOffset = this.state.scrollOffset == null ? -1 : this.state.scrollOffset | 0;
-		sig = Math.imul(sig ^ ownOffset, 0x01000193) | 0;
-		for (const item of this.items) {
-			if (isToolComponent(item)) {
-				const offset = Number((item as unknown as Record<symbol, unknown>)[SCROLL_OFFSET_KEY] ?? 0) | 0;
-				sig = Math.imul(sig ^ offset, 0x01000193) | 0;
-			}
-		}
-		return sig;
+		return this.state.scrollOffset == null ? -1 : this.state.scrollOffset | 0;
 	}
 
 	invalidate(): void {
@@ -905,11 +907,9 @@ export class TurnProgressBoxComponent {
 					(this.isDetailOpen(item) ? 8 : 0) |
 					(item.hideComponent ? 16 : 0);
 				const dur = Math.trunc(durationMsOf(item));
-				const off = Number((item as unknown as Record<symbol, unknown>)[SCROLL_OFFSET_KEY] ?? 0) | 0;
 				const contentLen = Array.isArray(item.result?.content) ? item.result.content.length : 0;
 				sig = Math.imul(sig ^ flags, 0x01000193) | 0;
 				sig = Math.imul(sig ^ dur, 0x01000193) | 0;
-				sig = Math.imul(sig ^ off, 0x01000193) | 0;
 				sig = Math.imul(sig ^ contentLen, 0x01000193) | 0;
 			} else if (isIntermediateAssistant(item)) {
 				sig = Math.imul(sig ^ (item.isStreaming ? 3 : 1), 0x01000193) | 0;
@@ -958,6 +958,8 @@ export class TurnProgressBoxComponent {
 		if (width < 8) return [];
 		const th = getActiveTheme<BoxTheme>();
 		const maxBody = expandedBoxBodyLimit();
+		const bottomHideThreshold = tallBoxBottomHideThreshold();
+		const editDiff = activeEditDiff();
 		const spin = spinIcon();
 		const itemsSig = this.computeItemsSig();
 		const autoHoldOpen = Boolean(this.state.autoHoldOpen);
@@ -966,6 +968,8 @@ export class TurnProgressBoxComponent {
 			fc &&
 			fc.width === width &&
 			fc.maxBody === maxBody &&
+			fc.bottomHideThreshold === bottomHideThreshold &&
+			fc.editDiff === editDiff &&
 			fc.theme === th &&
 			fc.spin === spin &&
 			fc.interactionVersion === this.state.interactionVersion &&
@@ -1040,6 +1044,8 @@ export class TurnProgressBoxComponent {
 			this.frameCache = {
 				width,
 				maxBody,
+				bottomHideThreshold,
+				editDiff,
 				theme: th,
 				spin,
 				interactionVersion: this.state.interactionVersion,
@@ -1169,7 +1175,6 @@ export class TurnProgressBoxComponent {
 
 				const indentCols = 2 + visibleWidth(detailIndent); // `│ ` + detailIndent
 				const detailWidth = Math.max(16, width - indentCols - 2);
-				const toolScroll = Number((tool as unknown as Record<symbol, unknown>)[SCROLL_OFFSET_KEY] ?? 0);
 				const cachedDetail = !toolRunning ? this.detailRenderCache.get(tool) : undefined;
 				let rawDetail: readonly string[];
 				if (
@@ -1177,7 +1182,7 @@ export class TurnProgressBoxComponent {
 					cachedDetail.width === detailWidth &&
 					cachedDetail.result === tool.result &&
 					cachedDetail.expanded === detailOpen &&
-					cachedDetail.scrollOffset === toolScroll
+					cachedDetail.editDiff === editDiff
 				) {
 					rawDetail = cachedDetail.lines;
 				} else {
@@ -1187,7 +1192,7 @@ export class TurnProgressBoxComponent {
 							width: detailWidth,
 							result: tool.result,
 							expanded: detailOpen,
-							scrollOffset: toolScroll,
+							editDiff,
 							lines: [...rawDetail],
 						});
 					}
@@ -1213,9 +1218,15 @@ export class TurnProgressBoxComponent {
 			}
 		}
 
-		// Cap tall boxes with the same adaptive viewport limit and `↑/↓ N more` border
-		// affordances used by chatbox and expanded tool boxes.
-		const maxOffset = Math.max(0, bodyLines.length - maxBody);
+		// Cap tall step lists with the adaptive viewport limit and `↑/↓ N more` border
+		// affordances, while giving any explicitly opened `[show]` tool detail full vertical
+		// room so results are never clipped by the outer Progress frame.
+		let openDetailLines = 0;
+		for (const d of logicalDetails) {
+			openDetailLines += d.endBodyRow - d.startBodyRow + 1;
+		}
+		const effectiveMaxBody = maxBody + openDetailLines;
+		const maxOffset = Math.max(0, bodyLines.length - effectiveMaxBody);
 		let offset = 0;
 		if (maxOffset === 0) {
 			this.stopScrollHold();
@@ -1230,7 +1241,7 @@ export class TurnProgressBoxComponent {
 			offset = maxOffset;
 		}
 
-		const visibleBody = maxOffset > 0 ? bodyLines.slice(offset, offset + maxBody) : bodyLines;
+		const visibleBody = maxOffset > 0 ? bodyLines.slice(offset, offset + effectiveMaxBody) : bodyLines;
 		const above = offset;
 		const below = bodyLines.length - (offset + visibleBody.length);
 		const aboveLabel = above > 0 ? `\u2191 ${above} more` : "";
@@ -1239,12 +1250,18 @@ export class TurnProgressBoxComponent {
 
 		// Leading spacer separates the progress box cleanly from the preceding user bubble.
 		const topLine = renderTopBorder(width, headerLeft, aboveLabel ? scrollPaint(aboveLabel) : "", headerRight, dim);
-		const plainBot = renderBottomBorder(width, dim);
-		const botLine = belowLabel ? paintScrollEdge(plainBot, "╰", "╯", belowLabel, width, dim, scrollPaint) : plainBot;
+		const showBottomHide = visibleBody.length + 2 > bottomHideThreshold;
+		const botCenter = [belowLabel ? scrollPaint(belowLabel) : "", showBottomHide ? dim(HIDE_LABEL) : ""]
+			.filter(Boolean)
+			.join(` ${dim("·")} `);
+		const botLine = renderBottomBorder(width, dim, botCenter);
 		const lines: string[] = ["", topLine, ...visibleBody, botLine];
 		const botRow = lines.length - 1;
 
-		const headerBoxToggleSpans = buttonSpan(topLine, 1, HIDE_LABEL, width - 1);
+		const headerBoxToggleSpans = [
+			...buttonSpan(topLine, 1, HIDE_LABEL, width - 1),
+			...(showBottomHide ? buttonSpan(botLine, botRow, HIDE_LABEL, width - 1) : []),
+		];
 		const headerToggleSpans = showAllToggle ? buttonSpan(topLine, 1, toggleText, width - 1) : [];
 		const scrollUpSpans = aboveLabel ? buttonSpan(topLine, 1, aboveLabel, width - 1) : [];
 		const scrollDownSpans = belowLabel ? buttonSpan(botLine, botRow, belowLabel, width - 1) : [];
@@ -1282,7 +1299,7 @@ export class TurnProgressBoxComponent {
 
 		this.lastHitMap = {
 			width,
-			maxBody,
+			maxBody: effectiveMaxBody,
 			boxExpanded: true,
 			summaryRow: null,
 			headerBoxToggleSpans,
@@ -1300,6 +1317,8 @@ export class TurnProgressBoxComponent {
 		this.frameCache = {
 			width,
 			maxBody,
+			bottomHideThreshold,
+			editDiff,
 			theme: th,
 			spin,
 			interactionVersion: this.state.interactionVersion,

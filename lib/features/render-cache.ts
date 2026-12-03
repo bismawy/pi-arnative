@@ -9,7 +9,7 @@
  * - Known, settled transcript children inside `chatContainer` cache their `render(width)` output
  *   and reuse it until `width` changes, `rows` changes (for expanded tool boxes), the
  *   session/model resets, or the component mutates (`invalidate`, `updateContent`,
- *   `updateDisplay`, `setExpanded`, `handleMouse`, `SCROLL_OFFSET`, etc.).
+ *   `updateDisplay`, `setExpanded`, `handleMouse`, etc.).
  * - Active components (`isStreaming`, `isPartial`, `argsPending`, `status === "running"`,
  *   active thinking dot animation, or active hold-scroll) always render fresh, while all
  *   earlier settled history hits the per-child cache in O(1).
@@ -34,11 +34,7 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { patchOnce } from "../patch.ts";
 import { RENDER_CACHE_KEY, choiceSetting } from "../preset-store.ts";
-import {
-	TOOL_BOX_SCROLL_HOLD_KEY as SCROLL_HOLD_KEY,
-	TOOL_BOX_SCROLL_OFFSET_KEY as SCROLL_OFFSET_KEY,
-	getRuntime,
-} from "../runtime.ts";
+import { getRuntime } from "../runtime.ts";
 import {
 	activeToolLayout,
 	isProgressBox,
@@ -174,6 +170,7 @@ export function clearRenderCache(): void {
 	state.epoch += 1;
 	state.childCache = new WeakMap();
 	state.containerCache = new WeakMap();
+	state.dynamicFrameCache = new WeakMap();
 }
 
 function findWidthEntry<T extends { width: number }>(
@@ -225,7 +222,6 @@ export function isDynamicChild(child: unknown): boolean {
 	if (c.isStreaming === true) return true;
 	if (c.isPartial === true || c.argsPending === true) return true;
 	if (c.status === "running") return true;
-	if (c[SCROLL_HOLD_KEY] !== undefined) return true;
 	const thinking = getRuntime().thinkingLabelState;
 	if (thinking?.active?.has(child)) return true;
 	return false;
@@ -362,7 +358,7 @@ function childMetaOf(child: unknown, state: RenderCacheState): ChildMeta {
 	return {
 		version: state.versions.get(cObj) ?? 0,
 		interactionVersion: 0,
-		scrollOffset: Number(cObj[SCROLL_OFFSET_KEY] ?? 0),
+		scrollOffset: 0,
 		expanded: Boolean(cObj.expanded),
 	};
 }
@@ -821,5 +817,4 @@ export default function registerRenderCache(pi: ExtensionAPI): void {
 
 export const __test = {
 	RENDER_CACHE_CONFIG_KEY,
-	SCROLL_OFFSET_KEY,
 };

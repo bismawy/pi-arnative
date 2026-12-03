@@ -1,11 +1,11 @@
 /**
  * Unified and side-by-side (Split) word-level diff renderer for the `edit` tool box.
  */
-import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { EDIT_DIFF_KEY, choiceSetting } from "./preset-store.ts";
 import { clearRenderCache } from "./features/render-cache.ts";
 
-const SPLIT_DIFF_MIN_WIDTH = 50;
+const SPLIT_DIFF_MIN_WIDTH = 64;
 const INTRA_LINE_MAX_TOKENS = 200;
 
 export type DiffTheme = {
@@ -30,7 +30,14 @@ export function setEditDiff(mode: EditDiffMode): void {
 	clearRenderCache();
 }
 
-type DiffSide = { styled: string } | null;
+type DiffSide = { gutter?: string; gutterW?: number; styled: string } | null;
+
+const LINE_NUM_PREFIX = /^(\s*\d+\s)(.*)$/;
+
+function splitLineNumber(raw: string): { gutter: string; code: string } {
+	const m = LINE_NUM_PREFIX.exec(raw);
+	return m ? { gutter: m[1]!, code: m[2]! } : { gutter: "", code: raw };
+}
 
 function unifiedDiffLines(diff: string, th: DiffTheme): string[] {
 	return diff.split("\n").map((l) =>
@@ -120,7 +127,15 @@ function highlightLinePair(oldText: string, newText: string, th: DiffTheme): { l
 function wrapDiffCell(side: DiffSide, width: number): string[] {
 	if (!side) return [""];
 	const clean = side.styled.replace(/\t/g, "  ");
-	return clean === "" ? [""] : wrapTextWithAnsi(clean, width);
+	const gutterW = side.gutterW ?? 0;
+	if (gutterW > 0 && side.gutter && width - gutterW >= 8) {
+		const codeW = width - gutterW;
+		const wrapped = clean === "" ? [""] : wrapTextWithAnsi(clean, codeW);
+		const pad = " ".repeat(gutterW);
+		return wrapped.map((line, i) => (i === 0 ? `${side.gutter}${line}` : `${pad}${line}`));
+	}
+	const combined = side.gutter ? `${side.gutter}${clean}` : clean;
+	return combined === "" ? [""] : wrapTextWithAnsi(combined, width);
 }
 
 function renderSplitPair(left: DiffSide, right: DiffSide, leftW: number, rightW: number, sep: string): string[] {
@@ -152,13 +167,34 @@ export function formatEditDiff(r: DiffResult, th: DiffTheme, inner: number, mode
 	if (!diff) return fallbackLines(r, th);
 	if (mode === "Unified" || inner < SPLIT_DIFF_MIN_WIDTH) return unifiedDiffLines(diff, th);
 
+	const rawLines = diff.split("\n");
+	let delCount = 0;
+	let addCount = 0;
+	for (const line of rawLines) {
+		if (line.startsWith("-") && !line.startsWith("---")) delCount++;
+		else if (line.startsWith("+") && !line.startsWith("+++")) addCount++;
+	}
+
 	const sep = th.fg("dim", " │ ");
 	const leftW = Math.floor((inner - 3) / 2);
 	const rightW = inner - 3 - leftW;
+	const leftHeader =
+		delCount > 0 ? `${th.fg("dim", "Before")} ${th.fg("toolDiffRemoved", `-${delCount}`)}` : th.fg("dim", "Before");
+	const rightHeader =
+		addCount > 0 ? `${th.fg("dim", "After")} ${th.fg("toolDiffAdded", `+${addCount}`)}` : th.fg("dim", "After");
 	const out: string[] = [
-		`${th.fg("dim", "Before")}${" ".repeat(Math.max(0, leftW - 6))}${sep}${th.fg("dim", "After")}`,
+		`${leftHeader}${" ".repeat(Math.max(0, leftW - visibleWidth(leftHeader)))}${sep}${rightHeader}`,
 		th.fg("dim", `${"─".repeat(leftW)}─┼─${"─".repeat(rightW)}`),
 	];
+
+	const makeSide = (raw: string, color: string): DiffSide => {
+		const { gutter, code } = splitLineNumber(raw);
+		return {
+			gutter: gutter ? th.fg("dim", gutter) : undefined,
+			gutterW: gutter.length,
+			styled: th.fg(color, code),
+		};
+	};
 
 	let dels: string[] = [];
 	let adds: string[] = [];
@@ -168,11 +204,29 @@ export function formatEditDiff(r: DiffResult, th: DiffTheme, inner: number, mode
 			const d = dels[i];
 			const a = adds[i];
 			if (d !== undefined && a !== undefined) {
-				const { left, right } = highlightLinePair(d, a, th);
-				out.push(...renderSplitPair({ styled: left }, { styled: right }, leftW, rightW, sep));
+				const dParts = splitLineNumber(d);
+				const aParts = splitLineNumber(a);
+				const { left, right } = highlightLinePair(dParts.code, aParts.code, th);
+				out.push(
+					...renderSplitPair(
+						{
+							gutter: dParts.gutter ? th.fg("dim", dParts.gutter) : undefined,
+							gutterW: dParts.gutter.length,
+							styled: left,
+						},
+						{
+							gutter: aParts.gutter ? th.fg("dim", aParts.gutter) : undefined,
+							gutterW: aParts.gutter.length,
+							styled: right,
+						},
+						leftW,
+						rightW,
+						sep,
+					),
+				);
 			} else {
-				const left: DiffSide = d !== undefined ? { styled: th.fg("toolDiffRemoved", d) } : null;
-				const right: DiffSide = a !== undefined ? { styled: th.fg("toolDiffAdded", a) } : null;
+				const left: DiffSide = d !== undefined ? makeSide(d, "toolDiffRemoved") : null;
+				const right: DiffSide = a !== undefined ? makeSide(a, "toolDiffAdded") : null;
 				out.push(...renderSplitPair(left, right, leftW, rightW, sep));
 			}
 		}
@@ -180,18 +234,25 @@ export function formatEditDiff(r: DiffResult, th: DiffTheme, inner: number, mode
 		adds = [];
 	};
 
-	for (const line of diff.split("\n")) {
+	for (const line of rawLines) {
 		if (line.startsWith("-") && !line.startsWith("---")) {
 			dels.push(line.slice(1));
 		} else if (line.startsWith("+") && !line.startsWith("+++")) {
 			adds.push(line.slice(1));
 		} else if (line.startsWith(" ")) {
 			flushChanges();
-			const side: DiffSide = { styled: th.fg("toolDiffContext", line.slice(1)) };
+			const side = makeSide(line.slice(1), "toolDiffContext");
 			out.push(...renderSplitPair(side, side, leftW, rightW, sep));
 		} else {
 			flushChanges();
-			out.push(th.fg("toolDiffContext", line));
+			const trimmed = line.trim();
+			if (trimmed === "...") {
+				const dots = th.fg("dim", "···");
+				out.push(`${dots}${" ".repeat(Math.max(0, leftW - 3))}${sep}${dots}`);
+			} else {
+				const meta = th.fg("dim", truncateToWidth(line, leftW, "…"));
+				out.push(`${meta}${" ".repeat(Math.max(0, leftW - visibleWidth(meta)))}${sep}`);
+			}
 		}
 	}
 	flushChanges();

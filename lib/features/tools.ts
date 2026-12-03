@@ -23,7 +23,7 @@ import { createBashTool, createEditTool, createFindTool, createGrepTool, createL
 import { Markdown, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createHoldRepeat, inSpans, renderBoxLines as box, type HoldRepeat, type TextSpan, textSpans } from "../box.ts";
+import { inSpans, renderBoxLines as box, type TextSpan, textSpans } from "../box.ts";
 import { getActiveTheme, stripAnsi, softSecondaryOf } from "../ansi.ts";
 import { actionWord } from "../todos.ts";
 import {
@@ -35,10 +35,6 @@ import {
 	type EditDiffMode,
 } from "../edit-diff.ts";
 import { markPatched, originalOf } from "../patch.ts";
-import {
-	TOOL_BOX_SCROLL_HOLD_KEY as SCROLL_HOLD,
-	TOOL_BOX_SCROLL_OFFSET_KEY as SCROLL_OFFSET,
-} from "../runtime.ts";
 
 export { EDIT_DIFF_CHOICES, activeEditDiff, formatEditDiff, setEditDiff, type EditDiffMode };
 
@@ -357,34 +353,6 @@ export function stripEdgesKeepingImages(lines: string[]): string[] {
 // target: every other cell of the box keeps pi's text selection, so the output stays
 // copyable. Recomputed on every render, because the label moves with the width and the key.
 const HINT_SPANS = Symbol.for("pi-arnative.toolBoxHintSpans");
-
-function stopScrollHold(comp: Record<symbol, unknown>): void {
-	const hold = comp[SCROLL_HOLD] as HoldRepeat | undefined;
-	if (hold && typeof hold.stop === "function") hold.stop();
-	comp[SCROLL_HOLD] = undefined;
-}
-
-function startScrollHold(
-	comp: Record<symbol, unknown> & { expanded?: boolean; ui?: { requestRender?: () => void } },
-	dir: -1 | 1,
-): void {
-	stopScrollHold(comp);
-	const hold = createHoldRepeat();
-	comp[SCROLL_HOLD] = hold;
-	hold.start(() => {
-		if (!comp.expanded) return false;
-		const meta = (comp[SCROLL_META] as { maxOffset: number; step: number } | undefined) ?? { maxOffset: 0, step: 6 };
-		const cur = Number(comp[SCROLL_OFFSET] ?? 0);
-		const next = Math.max(0, Math.min(meta.maxOffset, cur + dir * meta.step));
-		if (next === cur) return false;
-		comp[SCROLL_OFFSET] = next;
-		comp.ui?.requestRender?.();
-		return true;
-	});
-}
-const SCROLL_UP_SPANS = Symbol.for("pi-arnative.toolBoxScrollUpSpans");
-const SCROLL_DOWN_SPANS = Symbol.for("pi-arnative.toolBoxScrollDownSpans");
-const SCROLL_META = Symbol.for("pi-arnative.toolBoxScrollMeta");
 // A press already toggled this box; the release and the synthesized click that follow it
 // must not toggle it a second time.
 const PRESS_TOGGLED = Symbol.for("pi-arnative.toolBoxPressToggled");
@@ -394,18 +362,9 @@ export function expandedBoxBodyLimit(rows = process.stdout.rows || 28): number {
 	return Math.min(12, Math.max(6, Math.floor(rows * 0.35)));
 }
 
-function boxTokenPaint(tokens: readonly string[]): (text: string) => string {
-	const th = getActiveTheme<{ fg?(c: string, t: string): string }>();
-	if (!th?.fg) return (s) => s;
-	for (const token of tokens) {
-		try {
-			const probe = th.fg(token, "x");
-			if (typeof probe === "string" && probe.includes("x")) return (s) => th.fg!(token, s);
-		} catch {
-			// try next token
-		}
-	}
-	return (s) => s;
+/** Expanded boxes taller than this threshold add a centered bottom-border `[hide]` control. */
+export function tallBoxBottomHideThreshold(rows = process.stdout.rows || 28): number {
+	return Math.max(8, rows - 6);
 }
 
 export function paintScrollEdge(
@@ -429,42 +388,6 @@ export function paintScrollEdge(
 	return `${bgOpen}${content}${bgClose}`;
 }
 
-function capExpandedToolBox(
-	drawn: string[],
-	scrollOffset: number,
-	maxBody: number,
-	width: number,
-	borderPaint: (text: string) => string,
-	primaryPaint: (text: string) => string,
-): { lines: string[]; maxOffset: number; aboveLabel: string; belowLabel: string; botRow: number } {
-	if (drawn.length < 4 || !stripAnsi(drawn[0] ?? "").trimStart().startsWith("\u256d")) {
-		return { lines: drawn, maxOffset: 0, aboveLabel: "", belowLabel: "", botRow: -1 };
-	}
-	let botIdx = -1;
-	for (let i = drawn.length - 1; i >= 2; i--) {
-		const p = stripAnsi(drawn[i]!).trim();
-		if (p.startsWith("\u2570") && p.endsWith("\u256f")) {
-			botIdx = i;
-			break;
-		}
-	}
-	if (botIdx < 3) return { lines: drawn, maxOffset: 0, aboveLabel: "", belowLabel: "", botRow: -1 };
-	const body = drawn.slice(2, botIdx);
-	if (body.length <= maxBody) return { lines: drawn, maxOffset: 0, aboveLabel: "", belowLabel: "", botRow: botIdx };
-
-	const maxOffset = body.length - maxBody;
-	const offset = Math.max(0, Math.min(scrollOffset, maxOffset));
-	const visible = body.slice(offset, offset + maxBody);
-	const above = offset;
-	const below = body.length - (offset + visible.length);
-	const aboveLabel = above > 0 ? `\u2191 ${above} more` : "";
-	const belowLabel = below > 0 ? `\u2193 ${below} more` : "";
-	const top = aboveLabel ? paintScrollEdge(drawn[0]!, "\u256d", "\u256e", aboveLabel, width, borderPaint, primaryPaint) : drawn[0]!;
-	const bot = belowLabel ? paintScrollEdge(drawn[botIdx]!, "\u2570", "\u256f", belowLabel, width, borderPaint, primaryPaint) : drawn[botIdx]!;
-	const lines = [top, drawn[1]!, ...visible, bot, ...drawn.slice(botIdx + 1)];
-	return { lines, maxOffset, aboveLabel, belowLabel, botRow: 2 + visible.length };
-}
-
 // The patches below reinstall on every module load (pi's /reload re-evaluates the
 // extension in the same process), so a UI fix applies without restarting pi; see
 // lib/patch.ts for the originals/mark bookkeeping that makes that safe.
@@ -476,81 +399,58 @@ if (ToolExecutionComponent?.prototype?.render) {
 		const stripped = OWN_BOX.has(this.toolName) || boxTheirRenderers(this) || !hasOwnRendererDef(this);
 		this[STRIPPED_BOX] = stripped;
 		let drawn = stripped ? stripEdgesKeepingImages(lines) : lines;
-		if (stripped && this.expanded) {
-			const maxBody = expandedBoxBodyLimit();
-			const capped = capExpandedToolBox(
-				drawn,
-				Number(this[SCROLL_OFFSET] ?? 0),
-				maxBody,
-				width,
-				boxTokenPaint(["dim"]),
-				boxTokenPaint(["dim"]),
-			);
-			drawn = capped.lines;
-			this[SCROLL_OFFSET] = Math.max(0, Math.min(Number(this[SCROLL_OFFSET] ?? 0), capped.maxOffset));
-			this[SCROLL_META] = { maxOffset: capped.maxOffset, step: Math.max(1, Math.floor(maxBody / 2)) };
-			this[SCROLL_UP_SPANS] = capped.aboveLabel ? textSpans([drawn[0]!], capped.aboveLabel) : [];
-			this[SCROLL_DOWN_SPANS] =
-				capped.belowLabel && capped.botRow >= 0
-					? textSpans([drawn[capped.botRow]!], capped.belowLabel).map((s) => ({ ...s, row: capped.botRow }))
-					: [];
-		} else {
-			stopScrollHold(this);
-			this[SCROLL_OFFSET] = 0;
-			this[SCROLL_UP_SPANS] = [];
-			this[SCROLL_DOWN_SPANS] = [];
-			this[SCROLL_META] = undefined;
+		let botHideRow = -1;
+		if (stripped && this.expanded && drawn.length > tallBoxBottomHideThreshold()) {
+			for (let i = drawn.length - 1; i >= 2; i--) {
+				const p = stripAnsi(drawn[i]!).trim();
+				if (p.startsWith("\u2570") && p.endsWith("\u256f")) {
+					const th = getActiveTheme<{ fg?(c: string, t: string): string }>();
+					const dim = (s: string) => (th?.fg ? th.fg("dim", s) : s);
+					const next = [...drawn];
+					next[i] = paintScrollEdge(drawn[i]!, "\u2570", "\u256f", HINT_COLLAPSE, width, dim, dim);
+					drawn = next;
+					botHideRow = i;
+					break;
+				}
+			}
 		}
 		// Only a box this module laid out is measured here; a renderer pi owns keeps pi's
 		// own mouse path, since its row offsets come from a layout it did not show us.
-		// Title rows only (frame + title): a [show] inside the output must not become a button.
-		this[HINT_SPANS] = stripped
+		// Title rows (frame + title) plus optional bottom-border [hide]: a [show] inside
+		// the output must not become a button.
+		const topHints = stripped
 			? [...textSpans(drawn, HINT_EXPAND), ...textSpans(drawn, HINT_COLLAPSE)].filter((span) => span.row <= 1)
 			: [];
+		const botHints =
+			botHideRow >= 0
+				? textSpans([drawn[botHideRow]!], HINT_COLLAPSE).map((span) => ({ ...span, row: botHideRow }))
+				: [];
+		this[HINT_SPANS] = [...topHints, ...botHints];
 		return drawn;
 	});
 
-	// Click to expand/collapse or scroll, on the hint/more text alone. pi toggles on the
-	// "click" it synthesizes from a press and a release at the same cell, so a one-cell
-	// drift made the hint look inert, and the stripped row above the box left its top
-	// border dead. A left press on the button acts at once and the release plus the click
-	// that follow are swallowed; the click clears the flag, not the release, or that click
-	// would trigger twice. Any other cell is left to pi: a press there starts a selection,
-	// so the output can be copied.
+	// Click to expand/collapse on the hint text alone. pi toggles on the "click" it
+	// synthesizes from a press and a release at the same cell, so a one-cell drift made
+	// the hint look inert, and the stripped row above the box left its top border dead.
+	// A left press on the button acts at once and the release plus the click that follow
+	// are swallowed; the click clears the flag, not the release, or that click would
+	// trigger twice. Any other cell is left to pi: a press there starts a selection, so
+	// the output can be copied.
 	const origMouse = originalOf<(this: PatchedToolComponent, event: ToolMouseEventLike) => unknown>(proto, "handleMouse");
 	proto.handleMouse = markPatched(function (this: PatchedToolComponent, event: ToolMouseEventLike): unknown {
 		const onHint = (this[HINT_SPANS] as TextSpan[] | undefined)?.length
 			? inSpans(this[HINT_SPANS] as TextSpan[], event.y, event.x)
 			: false;
-		const onUp = (this[SCROLL_UP_SPANS] as TextSpan[] | undefined)?.length
-			? inSpans(this[SCROLL_UP_SPANS] as TextSpan[], event.y, event.x)
-			: false;
-		const onDown = (this[SCROLL_DOWN_SPANS] as TextSpan[] | undefined)?.length
-			? inSpans(this[SCROLL_DOWN_SPANS] as TextSpan[], event.y, event.x)
-			: false;
-		if ((onHint || onUp || onDown) && event.type === "press" && event.button === "left") {
-			stopScrollHold(this);
+		if (onHint && event.type === "press" && event.button === "left") {
 			// A child of the box (an image preview) keeps its own press.
 			const childHit = origMouse.call(this, event);
 			if (childHit) return childHit;
-			if (onHint) {
-				if (!this.result) return undefined;
-				this.setExpanded(!this.expanded);
-				this[PRESS_TOGGLED] = true;
-				return { handled: true, render: true };
-			}
-			const meta = (this[SCROLL_META] as { maxOffset: number; step: number } | undefined) ?? { maxOffset: 0, step: 6 };
-			const cur = Number(this[SCROLL_OFFSET] ?? 0);
-			const dir: -1 | 1 = onUp ? -1 : 1;
-			const next = Math.max(0, Math.min(meta.maxOffset, cur + dir * meta.step));
-			this[SCROLL_OFFSET] = next;
+			if (!this.result) return undefined;
+			this.setExpanded(!this.expanded);
 			this[PRESS_TOGGLED] = true;
-			startScrollHold(this, dir);
-			this.ui?.requestRender?.();
 			return { handled: true, render: true };
 		}
 		if (this[PRESS_TOGGLED] && (event.type === "release" || event.type === "click")) {
-			stopScrollHold(this);
 			if (event.type === "click") this[PRESS_TOGGLED] = false;
 			return { handled: true, render: false };
 		}
