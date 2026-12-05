@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- **Manual `/ask <topic>` interview command.** Run `/ask <topic>` or `/ask` to make the custom flagship question model author and open a structured interview about a specific topic or ambiguities before coding, falling back to a best-effort draft on errors (`lib/features/arnative.ts`, `lib/features/ask-user.ts`, `test/self-checks/feature-arnative.test.ts`, `test/single-entrypoint.test.ts`).
+- **Manual `/ask [topic]` interview command.** Run `/ask <topic>` or `/ask` to author structured clarifying questions using the configured question model (falling back to the active session model when unset), open the Arnative question dialog, and send the chosen answers into the chat via `pi.sendUserMessage()` (`lib/features/ask-user.ts`, `test/ask-user.test.ts`, `test/single-entrypoint.test.ts`).
 
 ### Added
 - **Smart `ask_user_question` tool with custom flagship model delegation.** Adds a structured 1 to 4 question dialog in the Arnative box theme with single/multi-select, automatic `Type something.` custom input, side-by-side or stacked markdown previews, a submit review tab, an RPC native-dialog fallback, and a non-interactive reconciler. Configure a dedicated question model, delegation mode (`Hybrid`, `Refine`, or `Off`), and reasoning level under `/arnative` → `Models & Context` → `Ask` so a flagship model can audit drafted questions or author them from `goal` and `ambiguities` while falling back to the active model's draft on errors or timeouts (`lib/ask-user.ts`, `lib/features/ask-user.ts`, `lib/features/arnative.ts`, `lib/preset-store.ts`, `extensions/index.ts`, `package.json`, `test/ask-user.test.ts`).

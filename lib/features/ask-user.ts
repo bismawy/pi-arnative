@@ -7,7 +7,7 @@
  *   automatic `Type something.` custom input, side-by-side or stacked `preview`,
  *   submit review tab) with RPC native-dialog fallback and non-interactive reconciler.
  */
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	Input,
 	matchesKey,
@@ -32,6 +32,7 @@ import {
 	buildDelegationUserPrompt,
 	buildQuestionnaireResponse,
 	extractSessionSnippet,
+	formatAnswerValue,
 	normalizeQuestions,
 	parseDelegatedResponse,
 	parseModelSpec,
@@ -45,6 +46,7 @@ import {
 } from "../ask-user.ts";
 import { softOf, softSecondaryOf, thinkingColorOf } from "../ansi.ts";
 import { boxRow, paintKeycapLegend, renderBoxLines, screenTitle, type BoxTheme } from "../box.ts";
+import { INPUT_LEGEND, InputPicker } from "../list-picker.ts";
 
 /** Hard timeout so a slow custom model never wedges an interactive turn. */
 export const DELEGATION_TIMEOUT_MS = 25_000;
@@ -793,7 +795,8 @@ export class AskUserDialog implements Component, Focusable {
 async function runRpcFallback(
 	ctx: ExtensionContext,
 	questions: readonly QuestionData[],
-): Promise<QuestionnaireResult> {	const answers: QuestionAnswer[] = [];
+): Promise<QuestionnaireResult> {
+	const answers: QuestionAnswer[] = [];
 	for (let i = 0; i < questions.length; i++) {
 		const q = questions[i]!;
 		const labels = [...q.options.map((o) => `${o.label} — ${o.description}`), CUSTOM_ROW_LABEL];
@@ -857,6 +860,97 @@ export async function openAskQuestionsDialog(
 		return runRpcFallback(ctx, questions);
 	}
 	return undefined;
+}
+
+/** Format manual `/ask` interview answers into a concise user message for the active agent. */
+export function formatInterviewPrompt(topic: string, result: QuestionnaireResult): string {
+	const lines = result.answers
+		.map((a) => {
+			const value = formatAnswerValue(a);
+			if (!value) return null;
+			const preview = a.preview ? `\n  Selected preview:\n${a.preview.split("\n").map((l) => `    ${l}`).join("\n")}` : "";
+			return `- **${a.question}** ${value}${preview}`;
+		})
+		.filter((line): line is string => line !== null);
+	return `Clarified requirements for "${topic}":\n${lines.join("\n")}\n\nProceed using these decisions.`;
+}
+
+/** Manual `/ask [topic]` command handler: authors structured questions via the configured
+ *  question model (or active session model as fallback) and feeds answers into the chat. */
+export async function runAskCommand(
+	pi: Pick<ExtensionAPI, "sendUserMessage">,
+	args: string,
+	ctx: ExtensionCommandContext,
+): Promise<void> {
+	if (!ctx.hasUI) {
+		ctx.ui.notify?.("[arnative] /ask requires an interactive UI.", "error");
+		return;
+	}
+
+	const configured = activeAskModel();
+	const activeSpec = ctx.model?.provider && ctx.model?.id ? `${ctx.model.provider}/${ctx.model.id}` : "";
+	const targetModel = configured || activeSpec;
+	if (!targetModel) {
+		ctx.ui.notify?.("[arnative] No active or configured Ask model available.", "error");
+		return;
+	}
+
+	let topic = args.trim();
+	if (!topic) {
+		const entered = ctx.mode !== "tui" && typeof ctx.ui.input === "function"
+			? await ctx.ui.input(`Ask (${targetModel})`, "")
+			: typeof ctx.ui.custom === "function"
+				? await ctx.ui.custom<string | null>((tui, theme, _kb, done) =>
+					new InputPicker(
+						theme,
+						{
+							title: screenTitle("Ask"),
+							description: `Topic or requirements to clarify via ${targetModel}.`,
+							legend: INPUT_LEGEND,
+						},
+						"",
+						{
+							done: (v) => done(v),
+							cancel: () => done(null),
+							requestRender: () => tui.requestRender(),
+						},
+						"e.g. Add caching to the API client",
+						ctx.thinkingLevel,
+					),
+				)
+				: null;
+		if (!entered || !entered.trim()) return;
+		topic = entered.trim();
+	}
+
+	const resolved = await resolveQuestions(
+		{ goal: topic, ambiguities: [topic] },
+		ctx,
+		undefined,
+		{ mode: "Hybrid", modelSpec: targetModel },
+	);
+	if ("error" in resolved) {
+		ctx.ui.notify?.(`[arnative] ${resolved.message}`, "error");
+		return;
+	}
+
+	const { questions, delegatedModel, delegatedAction } = resolved;
+	const delegatedLabel = delegatedModel && delegatedAction && delegatedAction !== "fallback"
+		? `${delegatedModel} (${delegatedAction})`
+		: undefined;
+
+	emitTerminalBell();
+	const result = await openAskQuestionsDialog(ctx, questions, { delegatedLabel });
+	if (!result) {
+		ctx.ui.notify?.("[arnative] This host cannot render the Ask dialog.", "error");
+		return;
+	}
+	if (result.cancelled || result.answers.length === 0) {
+		ctx.ui.notify?.("[arnative] Ask interview cancelled.", "info");
+		return;
+	}
+
+	pi.sendUserMessage(formatInterviewPrompt(topic, result));
 }
 
 // ---------------------------------------------------------------------------
@@ -931,6 +1025,11 @@ export default function registerAskUser(pi: ExtensionAPI): void {
 			};
 			return buildQuestionnaireResponse(enriched, questions);
 		},
+	});
+
+	pi.registerCommand("ask", {
+		description: "Clarify requirements with the configured question model (/ask [topic])",
+		handler: (args, ctx) => runAskCommand(pi, args, ctx),
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => reconcileAskTool(pi, ctx));

@@ -85,9 +85,8 @@ test("lib/features/arnative.ts self-check", async () => {
 	{
 		const registered = new Map<string, { description: string; handler: unknown }>();
 		registerCommands({ registerCommand: (name, options) => { registered.set(name, options as never); } } as never);
-		assert([...registered.keys()].join(",") === "arnative,ask,providers", "three commands: /arnative, /ask, and /providers");
+		assert([...registered.keys()].join(",") === "arnative,providers", "two commands: /arnative and /providers");
 		assert(typeof registered.get("providers")!.handler === "function", "/providers has a handler");
-		assert(typeof registered.get("ask")!.handler === "function", "/ask has a handler");
 		assert(MENUS.some((m) => m.value === "providers"), "/providers routes to a menu row that exists");
 		assert(
 			registered.get("arnative")!.description === "Arnative settings menu: themes, headers, footers, chatbox, animations, ask, auto-compact, model heal, render cache, payload limit, providers, usage, budget",

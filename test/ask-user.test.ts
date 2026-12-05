@@ -24,7 +24,7 @@ import {
 	type QuestionData,
 	type QuestionnaireResult,
 } from "../lib/ask-user.ts";
-import registerAskUser, { AskUserDialog, reconcileAskTool, resolveQuestions } from "../lib/features/ask-user.ts";
+import registerAskUser, { AskUserDialog, formatInterviewPrompt, reconcileAskTool, resolveQuestions, runAskCommand } from "../lib/features/ask-user.ts";
 import { resetPresetCache } from "../lib/preset-store.ts";
 import { stripAnsi } from "../lib/ansi.ts";
 
@@ -358,6 +358,7 @@ test("registerAskUser executes end-to-end through RPC fallback and non-interacti
 		registerTool: (def: typeof toolDef) => {
 			toolDef = def;
 		},
+		registerCommand: () => {},
 		on: () => {},
 	} as never);
 	assert.ok(toolDef);
@@ -397,11 +398,85 @@ test("reconcileAskTool strips ask_user_question when hasUI is false and restores
 
 	// Tool registration smoke check
 	const registeredTools: string[] = [];
+	const registeredCommands: string[] = [];
 	const registeredEvents: string[] = [];
 	registerAskUser({
 		registerTool: (t: { name: string }) => registeredTools.push(t.name),
+		registerCommand: (name: string) => registeredCommands.push(name),
 		on: (e: string) => registeredEvents.push(e),
 	} as never);
 	assert.deepEqual(registeredTools, [ASK_TOOL_NAME]);
+	assert.deepEqual(registeredCommands, ["ask"]);
 	assert.deepEqual(registeredEvents, ["before_agent_start"]);
+});
+
+test("runAskCommand falls back to active session model and sends answers to chat via sendUserMessage", async () => {
+	const authoredJson = JSON.stringify({
+		questions: [
+			{
+				header: "Cache",
+				question: "Which caching layer should we add?",
+				multiSelect: false,
+				options: [
+					{ label: "In-memory LRU (Recommended)", description: "Zero external dependencies, fast per-process." },
+					{ label: "Redis", description: "Shared across workers, requires external service." },
+				],
+			},
+		],
+	});
+
+	await withFixtureConfig(async () => {
+		// Leave askModel unset ("") and askMode "Off" to verify /ask still works via active ctx.model
+		setAskModel("");
+		setAskMode("Off");
+
+		const sent: string[] = [];
+		let lookedUp = "";
+		const mockPi = {
+			sendUserMessage: (content: string) => {
+				sent.push(content);
+			},
+		} as never;
+
+		const mockCtx = {
+			hasUI: true,
+			mode: "rpc",
+			model: { provider: "deepseek", id: "deepseek-v4.1-flash" },
+			ui: {
+				notify: () => {},
+				setWidget: () => {},
+				select: async (_title: string, items: string[]) => items[0],
+				input: async () => "",
+			},
+			sessionManager: {
+				buildContextEntries: () => [],
+			},
+			modelRegistry: {
+				find: (provider: string, id: string) => {
+					lookedUp = `${provider}/${id}`;
+					return { provider, id };
+				},
+				streamSimple: () => ({
+					result: async () => ({
+						content: [{ type: "text", text: authoredJson }],
+						stopReason: "stop",
+					}),
+				}),
+			},
+		} as never;
+
+		await runAskCommand(mockPi, "Add API caching", mockCtx);
+
+		assert.equal(lookedUp, "deepseek/deepseek-v4.1-flash");
+		assert.equal(sent.length, 1);
+		assert.ok(sent[0]!.includes('Clarified requirements for "Add API caching":'));
+		assert.ok(sent[0]!.includes("In-memory LRU (Recommended)"));
+		assert.ok(sent[0]!.includes("Proceed using these decisions."));
+
+		const formatted = formatInterviewPrompt("DB", {
+			cancelled: false,
+			answers: [{ questionIndex: 0, question: "Engine?", kind: "option", answer: "SQLite" }],
+		});
+		assert.ok(formatted.includes("- **Engine?** SQLite"));
+	});
 });
