@@ -793,8 +793,7 @@ export class AskUserDialog implements Component, Focusable {
 async function runRpcFallback(
 	ctx: ExtensionContext,
 	questions: readonly QuestionData[],
-): Promise<QuestionnaireResult> {
-	const answers: QuestionAnswer[] = [];
+): Promise<QuestionnaireResult> {	const answers: QuestionAnswer[] = [];
 	for (let i = 0; i < questions.length; i++) {
 		const q = questions[i]!;
 		const labels = [...q.options.map((o) => `${o.label} — ${o.description}`), CUSTOM_ROW_LABEL];
@@ -827,6 +826,37 @@ async function runRpcFallback(
 		}
 	}
 	return { answers, cancelled: false };
+}
+
+/** Run the interactive or RPC questionnaire for the given questions and return the enriched result. */
+export async function openAskQuestionsDialog(
+	ctx: ExtensionContext,
+	questions: readonly QuestionData[],
+	opts: { delegatedLabel?: string } = {},
+): Promise<QuestionnaireResult | undefined> {
+	const mode = (ctx as { mode?: string }).mode;
+	if (mode === "rpc" && typeof ctx.ui.select === "function") {
+		return runRpcFallback(ctx, questions);
+	}
+	if (typeof ctx.ui.custom === "function") {
+		let result = await ctx.ui.custom<QuestionnaireResult>(
+			(tui: TUI, theme: Theme, _kb, done) =>
+				new AskUserDialog(theme, questions, {
+					delegatedLabel: opts.delegatedLabel,
+					thinkingLevel: ctx.thinkingLevel,
+					onDone: done,
+					requestRender: () => tui.requestRender(),
+				}),
+		);
+		if (result === undefined && typeof ctx.ui.select === "function") {
+			result = await runRpcFallback(ctx, questions);
+		}
+		return result;
+	}
+	if (typeof ctx.ui.select === "function") {
+		return runRpcFallback(ctx, questions);
+	}
+	return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -880,27 +910,7 @@ export default function registerAskUser(pi: ExtensionAPI): void {
 				: undefined;
 
 			emitTerminalBell();
-
-			let result: QuestionnaireResult | undefined;
-			const mode = (ctx as { mode?: string }).mode;
-			if (mode === "rpc" && typeof ctx.ui.select === "function") {
-				result = await runRpcFallback(ctx, questions);
-			} else if (typeof ctx.ui.custom === "function") {
-				result = await ctx.ui.custom<QuestionnaireResult>(
-					(tui: TUI, theme: Theme, _kb, done) =>
-						new AskUserDialog(theme, questions, {
-							delegatedLabel,
-							thinkingLevel: ctx.thinkingLevel,
-							onDone: done,
-							requestRender: () => tui.requestRender(),
-						}),
-				);
-				if (result === undefined && typeof ctx.ui.select === "function") {
-					result = await runRpcFallback(ctx, questions);
-				}
-			} else if (typeof ctx.ui.select === "function") {
-				result = await runRpcFallback(ctx, questions);
-			}
+			const result = await openAskQuestionsDialog(ctx, questions, { delegatedLabel });
 
 			if (!result) {
 				return {

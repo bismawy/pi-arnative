@@ -73,6 +73,7 @@ import {
 	type ToolLayoutMode,
 } from "./progress-group.ts";
 import { INPUT_LEGEND, InputPicker, LIST_LEGEND_LIVE, LIST_LEGEND_MOVE, LIST_LEGEND_ROOT, ListPicker, nameRows, rowText, type ListPickerText, type ListRow } from "../list-picker.ts";
+import { openAskQuestionsDialog, resolveQuestions } from "./ask-user.ts";
 import { openUsage } from "./usage.ts";
 import { SHORTCUT_OPEN_ARNATIVE } from "../shortcuts.ts";
 
@@ -1158,11 +1159,80 @@ export function shouldApplyDefaultTheme(
 
 /** Register every slash command this package owns. Exported so the self-check can assert the
  *  set without starting a session. */
+async function askCommandHandler(args: string, ctx: ExtensionCommandContext): Promise<void> {
+	if (!ctx.hasUI) {
+		ctx.ui.notify?.("[arnative] /ask requires an interactive UI.", "error");
+		return;
+	}
+	const directTopic = args.trim();
+	const workingLabel = activeAskModel() || "active model";
+	for (;;) {
+		const topicText = directTopic
+			? directTopic
+			: await ctx.ui.custom<string | null>((tui, theme, _kb, done) =>
+				new InputPicker(
+					theme,
+					{
+						title: screenTitle("Ask"),
+						description: `Topic or ambiguities to interview about via ${workingLabel}.`,
+						legend: INPUT_LEGEND,
+					},
+					"",
+					{
+						done: (v) => done(v),
+						cancel: () => done(null),
+						requestRender: () => tui.requestRender(),
+					},
+					"",
+					ctx.thinkingLevel,
+				),
+			);
+		if (topicText === null) return;
+		const topic = topicText.trim();
+		if (!topic) return;
+
+		ctx.ui.notify?.(`[arnative] Interviewing with ${workingLabel}…`, "info");
+		const resolved = await resolveQuestions(
+			{ goal: topic, context: directTopic ? "" : topic, ambiguities: [topic] },
+			ctx as unknown as never,
+		);
+		if ("error" in resolved) {
+			ctx.ui.notify?.(resolved.message, "error");
+			return;
+		}
+		const { questions, delegatedModel, delegatedAction, fallbackReason } = resolved;
+		if (fallbackReason) {
+			ctx.ui.notify?.(`[arnative] Ask model fallback (${fallbackReason}) — using best-effort draft.`, "warning");
+		}
+		const delegatedLabel = delegatedModel && delegatedAction && delegatedAction !== "fallback"
+			? `${delegatedModel} (${delegatedAction})`
+			: undefined;
+		const result = await openAskQuestionsDialog(ctx as unknown as never, questions, { delegatedLabel });
+		if (!result) {
+			ctx.ui.notify?.("[arnative] This host cannot render the Ask dialog.", "error");
+			return;
+		}
+		if (!result.cancelled && result.answers.length > 0) {
+			const summary = result.answers
+				.map((a) => `${a.question}: ${a.selected?.length ? a.selected.join(", ") : a.answer ?? ""}`)
+				.join("\n");
+			ctx.ui.notify?.("[arnative] Interview answers:\n" + summary, "info");
+		} else {
+			ctx.ui.notify?.("[arnative] Interview cancelled.", "info");
+		}
+		return;
+	}
+}
+
 export function registerCommands(pi: Pick<ExtensionAPI, "registerCommand">): void {
 	pi.registerCommand("arnative", {
 		description: "Arnative settings menu: themes, headers, footers, chatbox, animations, ask, auto-compact, model heal, render cache, payload limit, providers, usage, budget",
 		getArgumentCompletions: arnativeCompletions,
 		handler: arnativeHandler,
+	});
+	pi.registerCommand("ask", {
+		description: "Interview you with the custom flagship question model about a topic or ambiguities (/ask <topic>)",
+		handler: askCommandHandler,
 	});
 	// Shortcut for the screen people reach for by name: it goes through the same handler, so
 	// `/providers` and `/arnative providers` cannot drift apart.
