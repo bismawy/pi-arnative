@@ -25,7 +25,19 @@ import {
 	setSpinnerPreset,
 	type SpinnerPreset,
 } from "../spinner.ts";
-import { CHATBOX_DIALOG_KEY, CHATBOX_PRESET_KEY, CHATBOX_PROMPT_KEY, EDIT_DIFF_KEY, FOOTER_COST_KEY, FOOTER_PRESET_KEY, HEADER_PRESET_KEY, BUDGET_DAY_KEY, BUDGET_ENFORCE_KEY, BUDGET_MONTH_KEY, PAYLOAD_LIMIT_KEY, RENDER_CACHE_KEY, TOOL_LAYOUT_KEY, ensureChoices } from "../preset-store.ts";
+import { ASK_MODE_KEY, ASK_MODEL_KEY, ASK_THINKING_KEY, CHATBOX_DIALOG_KEY, CHATBOX_PRESET_KEY, CHATBOX_PROMPT_KEY, EDIT_DIFF_KEY, FOOTER_COST_KEY, FOOTER_PRESET_KEY, HEADER_PRESET_KEY, BUDGET_DAY_KEY, BUDGET_ENFORCE_KEY, BUDGET_MONTH_KEY, PAYLOAD_LIMIT_KEY, RENDER_CACHE_KEY, TOOL_LAYOUT_KEY, ensureChoices } from "../preset-store.ts";
+import {
+	ASK_MODE_CHOICES,
+	ASK_THINKING_CHOICES,
+	activeAskMode,
+	activeAskModel,
+	activeAskThinking,
+	setAskMode,
+	setAskModel,
+	setAskThinking,
+	type AskMode,
+	type AskThinking,
+} from "../ask-user.ts";
 import { EDIT_DIFF_CHOICES, activeEditDiff, setEditDiff, type EditDiffMode } from "./tools.ts";
 import { CHATBOX_PRESETS, CHATBOX_PROMPTS, DEFAULT_CHATBOX_DIALOG, FOOTER_PRESETS, activeChatboxDialog, activeChatboxPreset, activeChatboxPrompt, activeFooterCost, activeFooterPreset, nextChatboxDialog, nextChatboxPrompt, setChatboxDialog, setChatboxPreset, setChatboxPrompt, setFooterCost, setFooterPreset, type ChatboxPreset } from "./footer.ts";
 import { activeBudgetDay, activeBudgetEnforce, activeBudgetMonth, openBudget } from "./budget.ts";
@@ -74,7 +86,7 @@ export interface MenuCategory {
 export const MENU_CATEGORIES: readonly MenuCategory[] = [
 	{ label: "Appearance", description: "themes, headers, footers, chatbox" },
 	{ label: "Display", description: "animations, diffs, tool layout, render cache" },
-	{ label: "Models & Context", description: "custom providers, model heal, auto-compact, payload limit" },
+	{ label: "Models & Context", description: "custom providers, ask model, model heal, auto-compact, payload limit" },
 	{ label: "Spend", description: "usage dashboard, budget caps" },
 ];
 
@@ -100,7 +112,7 @@ export function categoryMenus(group: MenuGroup, menus: readonly ArnativeMenu[] =
 /** Title of the settings menu, derived from `screenTitle` so the format lives in one place. */
 export const MENU_TITLE = screenTitle("Settings");
 /** One-line description under the menu title. */
-export const MENU_DESC = "Themes, headers, footers, chatbox, animations, auto-compact, render, payload, providers, usage, budget";
+export const MENU_DESC = "Themes, headers, footers, chatbox, animations, ask, auto-compact, render, payload, providers, usage, budget";
 
 const THEMES_PICKER_TEXT: ListPickerText = {
 	title: screenTitle("Themes"),
@@ -698,6 +710,226 @@ const openPayloadLimit = async (ctx: ExtensionCommandContext): Promise<boolean |
 	}
 };
 
+const ASK_ACTIVE_MODEL_LABEL = "Active model (default)";
+
+const ASK_MODE_NOTES: Record<AskMode, string> = {
+	Hybrid: "refine drafted questions AND author from goal/ambiguities (recommended)",
+	Refine: "audit & upgrade drafted questions from the active model only",
+	Off: "never delegate — always show the active model's questions directly",
+};
+
+const ASK_THINKING_NOTES: Record<AskThinking, string> = {
+	off: "fastest — no reasoning tokens",
+	low: "quick quality pass (default)",
+	medium: "deeper trade-off analysis for complex specs",
+	high: "thorough architecture-grade question synthesis",
+};
+
+export function askSettingsRows(model: string, mode: AskMode, thinking: AskThinking): ListRow[] {
+	return [
+		{ label: "Question model", note: model || ASK_ACTIVE_MODEL_LABEL },
+		{ label: "Mode", note: `${mode} — ${ASK_MODE_NOTES[mode]}` },
+		{ label: "Thinking", note: `${thinking} — ${ASK_THINKING_NOTES[thinking]}` },
+	];
+}
+
+export function askModeRows(opened: AskMode): ListRow[] {
+	return ASK_MODE_CHOICES.map((c) => ({ label: c, note: ASK_MODE_NOTES[c], chosen: c === opened }));
+}
+
+export function askThinkingRows(opened: AskThinking): ListRow[] {
+	return ASK_THINKING_CHOICES.map((c) => ({ label: c, note: ASK_THINKING_NOTES[c], chosen: c === opened }));
+}
+
+function availableAskModels(ctx: ExtensionCommandContext): { spec: string; scoped: boolean }[] {
+	const scoped = (ctx as { scopedModels?: readonly { model: { provider: string; id: string } }[] }).scopedModels ?? [];
+	const available = ctx.modelRegistry?.getAvailable?.() ?? [];
+	const seen = new Set<string>();
+	const out: { spec: string; scoped: boolean }[] = [];
+	for (const entry of scoped) {
+		const m = entry?.model;
+		if (!m?.provider || !m?.id) continue;
+		const spec = `${m.provider}/${m.id}`;
+		if (seen.has(spec)) continue;
+		seen.add(spec);
+		out.push({ spec, scoped: true });
+	}
+	for (const m of available) {
+		if (!m?.provider || !m?.id) continue;
+		const spec = `${m.provider}/${m.id}`;
+		if (seen.has(spec)) continue;
+		seen.add(spec);
+		out.push({ spec, scoped: false });
+	}
+	return out;
+}
+
+const openAskModelPicker = async (ctx: ExtensionCommandContext): Promise<void> => {
+	const current = activeAskModel();
+	const entries = availableAskModels(ctx);
+	const specs = entries.map((e) => e.spec);
+	const rows: ListRow[] = [
+		{
+			label: ASK_ACTIVE_MODEL_LABEL,
+			note: "use the session's active model (no delegation)",
+			chosen: current === "",
+		},
+		...entries.map((entry) => ({
+			label: entry.spec,
+			...(entry.scoped ? { note: "scoped" } : {}),
+			chosen: entry.spec === current,
+		})),
+	];
+	if (current && !specs.includes(current)) {
+		rows.splice(1, 0, { label: current, note: "configured (not currently available)", chosen: true });
+	}
+	const cursor = current || ASK_ACTIVE_MODEL_LABEL;
+	const pickerText: ListPickerText = {
+		title: screenTitle("Ask Model"),
+		description: "Model used to refine or author ask_user_question dialogs (press / to filter).",
+		legend: "[/] Filter  [↑↓] Move  [Enter] Select  [Esc] Back",
+	};
+
+	if (ctx.mode !== "tui") {
+		const labels = rows.map((r) => (r.chosen ? `${r.label} ✓` : r.label));
+		const pick = await ctx.ui.select(pickerText.title, labels);
+		if (pick === undefined) return;
+		const idx = labels.indexOf(pick);
+		const chosen = idx === 0 ? "" : rows[idx]?.label ?? "";
+		setAskModel(chosen);
+		ctx.ui.notify(`[arnative] Ask model: ${chosen || ASK_ACTIVE_MODEL_LABEL}`, "info");
+		return;
+	}
+
+	const picked = await ctx.ui.custom<number | null>((tui, theme, _kb, done) => {
+		const picker = new ListPicker(
+			theme,
+			rows,
+			cursor,
+			{
+				preview: () => {},
+				revert: () => {},
+				done: () => done(picker.index),
+				cancel: () => done(null),
+				back: () => done(null),
+				requestRender: () => tui.requestRender(),
+				search: "models",
+			},
+			pickerText,
+			false,
+			ctx.thinkingLevel,
+			10,
+		);
+		return picker;
+	});
+	if (picked === null || picked === undefined || picked < 0) return;
+	const chosen = picked === 0 ? "" : rows[picked]?.label ?? "";
+	setAskModel(chosen);
+	announce(ctx.ui, `Ask model: ${chosen || ASK_ACTIVE_MODEL_LABEL}.`);
+};
+
+const openAsk = async (ctx: ExtensionCommandContext): Promise<boolean | void> => {
+	let cursor: string | undefined;
+	for (;;) {
+		const model = activeAskModel();
+		const mode = activeAskMode();
+		const thinking = activeAskThinking();
+		const rows = askSettingsRows(model, mode, thinking);
+		const text: ListPickerText = {
+			title: screenTitle("Ask"),
+			description: "Delegate ask_user_question refinement/authoring to a flagship model.",
+			legend: LIST_LEGEND_MOVE,
+		};
+
+		if (ctx.mode !== "tui") {
+			const labels = rows.map(rowText);
+			const pick = await ctx.ui.select(text.title, labels);
+			if (pick === undefined) return;
+			const idx = labels.indexOf(pick);
+			if (idx === 0) await openAskModelPicker(ctx);
+			else if (idx === 1) {
+				const mPick = await ctx.ui.select(screenTitle("Ask Mode"), ASK_MODE_CHOICES.map((c) => (c === mode ? `${c} ✓` : c)));
+				if (mPick) {
+					const val = ASK_MODE_CHOICES[ASK_MODE_CHOICES.findIndex((c) => mPick.startsWith(c))];
+					if (val) {
+						setAskMode(val);
+						ctx.ui.notify(`[arnative] Ask mode: ${val}`, "info");
+					}
+				}
+			} else if (idx === 2) {
+				const tPick = await ctx.ui.select(screenTitle("Ask Thinking"), ASK_THINKING_CHOICES.map((c) => (c === thinking ? `${c} ✓` : c)));
+				if (tPick) {
+					const val = ASK_THINKING_CHOICES[ASK_THINKING_CHOICES.findIndex((c) => tPick.startsWith(c))];
+					if (val) {
+						setAskThinking(val);
+						ctx.ui.notify(`[arnative] Ask thinking: ${val}`, "info");
+					}
+				}
+			}
+			return;
+		}
+
+		const choice = await ctx.ui.custom<{ index?: number; back?: boolean }>((tui, theme, _kb, done) => {
+			const picker = new ListPicker(
+				theme,
+				rows,
+				cursor,
+				{
+					preview: () => {},
+					revert: () => {},
+					done: () => done({ index: picker.index }),
+					cancel: () => done({ back: false }),
+					back: () => done({ back: true }),
+					requestRender: () => tui.requestRender(),
+				},
+				text,
+				false,
+				ctx.thinkingLevel,
+			);
+			return picker;
+		});
+		if (choice.index === undefined) return choice.back === true;
+		cursor = rows[choice.index]?.label;
+		if (choice.index === 0) {
+			await openAskModelPicker(ctx);
+		} else if (choice.index === 1) {
+			await openChoicePicker(ctx, {
+				choices: ASK_MODE_CHOICES,
+				rows: askModeRows(mode),
+				opened: mode,
+				text: {
+					title: screenTitle("Ask Mode"),
+					description: "How the custom question model participates in ask_user_question.",
+					legend: LIST_LEGEND_MOVE,
+				},
+				onCommit: (idx, isTui) => {
+					const val = ASK_MODE_CHOICES[idx]!;
+					setAskMode(val);
+					if (isTui) announce(ctx.ui, `Ask mode: ${val}.`);
+					else ctx.ui.notify(`[arnative] Ask mode: ${val}`, "info");
+				},
+			});
+		} else if (choice.index === 2) {
+			await openChoicePicker(ctx, {
+				choices: ASK_THINKING_CHOICES,
+				rows: askThinkingRows(thinking),
+				opened: thinking,
+				text: {
+					title: screenTitle("Ask Thinking"),
+					description: "Reasoning level passed to the delegated question model.",
+					legend: LIST_LEGEND_MOVE,
+				},
+				onCommit: (idx, isTui) => {
+					const val = ASK_THINKING_CHOICES[idx]!;
+					setAskThinking(val);
+					if (isTui) announce(ctx.ui, `Ask thinking: ${val}.`);
+					else ctx.ui.notify(`[arnative] Ask thinking: ${val}`, "info");
+				},
+			});
+		}
+	}
+};
+
 export const MENUS: ArnativeMenu[] = [
 	{
 		value: "themes",
@@ -761,6 +993,13 @@ export const MENUS: ArnativeMenu[] = [
 		description: "custom endpoints: endpoint, key, name — the rest is automatic",
 		group: "Models & Context",
 		open: openProviders,
+	},
+	{
+		value: "ask",
+		label: "Ask",
+		description: "custom flagship model, mode & thinking level for ask_user_question",
+		group: "Models & Context",
+		open: openAsk,
 	},
 	{
 		value: "heal",
@@ -921,7 +1160,7 @@ export function shouldApplyDefaultTheme(
  *  set without starting a session. */
 export function registerCommands(pi: Pick<ExtensionAPI, "registerCommand">): void {
 	pi.registerCommand("arnative", {
-		description: "Arnative settings menu: themes, headers, footers, chatbox, animations, auto-compact, model heal, render cache, payload limit, providers, usage, budget",
+		description: "Arnative settings menu: themes, headers, footers, chatbox, animations, ask, auto-compact, model heal, render cache, payload limit, providers, usage, budget",
 		getArgumentCompletions: arnativeCompletions,
 		handler: arnativeHandler,
 	});
@@ -947,6 +1186,9 @@ export function recordProfile(): void {
 		[SPINNER_GRADIENT_KEY]: activeSpinnerGradient() ? "on" : "off",
 		[EDIT_DIFF_KEY]: activeEditDiff(),
 		[TOOL_LAYOUT_KEY]: activeToolLayout(),
+		[ASK_MODEL_KEY]: activeAskModel(),
+		[ASK_MODE_KEY]: activeAskMode(),
+		[ASK_THINKING_KEY]: activeAskThinking(),
 		[AUTO_COMPACT_KEY]: activeAutoCompact(),
 		[PAYLOAD_LIMIT_KEY]: savedPayloadLimit(),
 		[MODEL_HEAL_KEY]: activeModelHeal(),

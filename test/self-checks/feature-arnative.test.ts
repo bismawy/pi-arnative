@@ -21,10 +21,10 @@ test("lib/features/arnative.ts self-check", async () => {
 	assert(rowText(labels[0]!) === "Themes · arnative themes only (all themes: /settings → Theme)", "menu row text format");
 	assert(labels[0]!.label === "Themes" && labels[0]!.note === "arnative themes only (all themes: /settings → Theme)", "menu row keeps label and note apart");
 	assert(MENU_TITLE === "Settings - Arnative\u2819", `the menu title is the pinned string, got ${MENU_TITLE}`);
-	assert(MENU_DESC === "Themes, headers, footers, chatbox, animations, auto-compact, render, payload, providers, usage, budget", `the menu description is the pinned string, got ${MENU_DESC}`);
+	assert(MENU_DESC === "Themes, headers, footers, chatbox, animations, ask, auto-compact, render, payload, providers, usage, budget", `the menu description is the pinned string, got ${MENU_DESC}`);
 	// Every menu row is reachable and the description names them all, so a new screen cannot
 	// be added to MENUS and forgotten in the copy a user reads first.
-	assert(MENUS.length === 14, "fourteen settings screens");
+	assert(MENUS.length === 15, "fifteen settings screens");
 	{
 		const catRows = menuRows([...MENU_CATEGORIES]);
 		assert(catRows.map((r) => r.label).join(",") === "Appearance,Display,Models & Context,Spend", "root menu lists the four categories in order");
@@ -33,7 +33,7 @@ test("lib/features/arnative.ts self-check", async () => {
 		const display = categoryMenus("Display");
 		assert(display.map((m) => m.value).join(",") === "animations,diffs,tools,render", "Display group lists Animations, Diffs, Tool layout, Render cache in order");
 		const modelsCtx = categoryMenus("Models & Context");
-		assert(modelsCtx.map((m) => m.value).join(",") === "providers,heal,compact,payload", "Models & Context group lists Providers, Model heal, Auto-compact, Payload limit in order");
+		assert(modelsCtx.map((m) => m.value).join(",") === "providers,ask,heal,compact,payload", "Models & Context group lists Providers, Ask, Model heal, Auto-compact, Payload limit in order");
 		const heal = modelHealRows("Flags");
 		assert(heal.map((r) => r.label).join(",") === "Full,Flags,Off,Run now", "Model heal rows: three modes then Run now");
 		assert(heal.filter((r) => r.chosen).map((r) => r.label).join(",") === "Flags", "Model heal marks only the saved mode");
@@ -51,7 +51,7 @@ test("lib/features/arnative.ts self-check", async () => {
 		assert(plCustom.filter((r) => r.chosen).map((r) => r.label).join(",") === "Custom", "Payload limit marks Custom when a non-preset MB is active");
 		assert(plCustom[plCustom.length - 1]!.note!.includes("11 MB"), "Custom row displays the active custom MB");
 	}
-	for (const label of ["Themes", "Headers", "Footers", "Chatbox", "Animations", "Diffs", "Tool layout", "Auto-compact", "Render cache", "Payload limit", "Providers", "Usage", "Budget"]) {
+	for (const label of ["Themes", "Headers", "Footers", "Chatbox", "Animations", "Diffs", "Tool layout", "Ask", "Auto-compact", "Render cache", "Payload limit", "Providers", "Usage", "Budget"]) {
 		assert(MENUS.some((m) => m.label === label), `MENUS carries the ${label} screen`);
 	}
 	assert(/^Settings - Arnative/.test(MENU_TITLE), "title follows `<setting> - <extension>`");
@@ -89,7 +89,7 @@ test("lib/features/arnative.ts self-check", async () => {
 		assert(typeof registered.get("providers")!.handler === "function", "/providers has a handler");
 		assert(MENUS.some((m) => m.value === "providers"), "/providers routes to a menu row that exists");
 		assert(
-			registered.get("arnative")!.description === "Arnative settings menu: themes, headers, footers, chatbox, animations, auto-compact, model heal, render cache, payload limit, providers, usage, budget",
+			registered.get("arnative")!.description === "Arnative settings menu: themes, headers, footers, chatbox, animations, ask, auto-compact, model heal, render cache, payload limit, providers, usage, budget",
 			"the /arnative command description names every screen: " + registered.get("arnative")!.description,
 		);
 	}
