@@ -62,7 +62,7 @@ test("single entry point registers every feature with zero duplicate commands, t
 
 	registerPiArnative(mockPi as never);
 
-	for (const required of ["arnative", "providers", "usage", "todos", "model-heal"]) {
+	for (const required of ["arnative", "providers", "usage", "todos", "model-heal", "ask"]) {
 		assert.ok(commands.includes(required), `missing command /${required}`);
 	}
 	assert.ok(tools.includes("todo"), "missing todo tool");
