@@ -66,6 +66,7 @@ test("single entry point registers every feature with zero duplicate commands, t
 		assert.ok(commands.includes(required), `missing command /${required}`);
 	}
 	assert.ok(tools.includes("todo"), "missing todo tool");
+	assert.ok(tools.includes("ask_user_question"), "missing ask_user_question tool");
 	assert.equal(toolRendererCount, 1, "expected exactly one tool renderer registration");
 	assert.ok(messageRenderers.includes("pi-jev-eye-review"), "missing message renderer registration");
 	assert.equal(new Set(commands).size, commands.length, `duplicate commands: ${commands.join(", ")}`);

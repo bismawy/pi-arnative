@@ -9,6 +9,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerLifecycleFeatures } from "../lib/runtime.ts";
 import registerArnative from "../lib/features/arnative.ts";
+import registerAskUser from "../lib/features/ask-user.ts";
 import registerAutoCompact from "../lib/features/auto-compact.ts";
 import registerBudget from "../lib/features/budget.ts";
 import registerFooter from "../lib/features/footer.ts";
@@ -33,6 +34,7 @@ const FEATURES: readonly ((pi: ExtensionAPI) => void)[] = [
 	registerAutoCompact,
 	registerModelHeal,
 	registerTodos,
+	registerAskUser,
 	registerArnative,
 ];
 
