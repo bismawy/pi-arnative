@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Structured `/plan [prompt]` interview and split command.** Run `/plan <prompt>` or `/plan` to clarify scope and architecture through the Arnative question dialog (with an optional adaptive follow-up round via `ask_user_question` when major decisions remain after inspecting `cwd`), check for existing `AGENTS.md` and `PLAN.md` files, and split durable repo context into `AGENTS.md` (delta merge when present) and milestone decisions, ordered steps with `done-criteria`, and conditional Mermaid 12.1.0 diagrams into `PLAN.md` after confirmation (`lib/plan.ts`, `lib/features/plan.ts`, `lib/ask-user.ts`, `lib/features/ask-user.ts`, `extensions/index.ts`, `test/plan.test.ts`, `test/single-entrypoint.test.ts`).
+
 ## [0.19.0] - 2026-12-05
 
 ### Added

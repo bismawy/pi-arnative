@@ -32,6 +32,7 @@ import {
 	buildDelegationUserPrompt,
 	buildQuestionnaireResponse,
 	extractSessionSnippet,
+	formatAnswerBullets,
 	formatAnswerValue,
 	normalizeQuestions,
 	parseDelegatedResponse,
@@ -864,27 +865,38 @@ export async function openAskQuestionsDialog(
 
 /** Format manual `/ask` interview answers into a concise user message for the active agent. */
 export function formatInterviewPrompt(topic: string, result: QuestionnaireResult): string {
-	const lines = result.answers
-		.map((a) => {
-			const value = formatAnswerValue(a);
-			if (!value) return null;
-			const preview = a.preview ? `\n  Selected preview:\n${a.preview.split("\n").map((l) => `    ${l}`).join("\n")}` : "";
-			return `- **${a.question}** ${value}${preview}`;
-		})
-		.filter((line): line is string => line !== null);
+	const lines = formatAnswerBullets(result);
 	return `Clarified requirements for "${topic}":\n${lines.join("\n")}\n\nProceed using these decisions.`;
 }
 
-/** Manual `/ask [topic]` command handler: authors structured questions via the configured
- *  question model (or active session model as fallback) and feeds answers into the chat. */
-export async function runAskCommand(
-	pi: Pick<ExtensionAPI, "sendUserMessage">,
+export interface InterviewOptions {
+	/** Command name shown in notifications, e.g. "/ask" or "/plan". */
+	commandName: string;
+	/** Title shown in the topic InputPicker when no argument was passed. */
+	pickerTitle: string;
+	/** Description factory for the topic InputPicker. */
+	pickerDescription: (targetModel: string) => string;
+	/** Placeholder shown in the topic InputPicker. */
+	placeholder: string;
+	/** Optional extra context forwarded to `resolveQuestions`. */
+	context?: string;
+}
+
+export interface InterviewOutcome {
+	topic: string;
+	result: QuestionnaireResult;
+}
+
+/** Shared interactive interview pipeline: resolves topic and model, authors structured
+ *  questions via `resolveQuestions`, and collects user answers in the Arnative dialog. */
+export async function runQuestionInterview(
 	args: string,
 	ctx: ExtensionCommandContext,
-): Promise<void> {
+	opts: InterviewOptions,
+): Promise<InterviewOutcome | null> {
 	if (!ctx.hasUI) {
-		ctx.ui.notify?.("[arnative] /ask requires an interactive UI.", "error");
-		return;
+		ctx.ui.notify?.(`[arnative] ${opts.commandName} requires an interactive UI.`, "error");
+		return null;
 	}
 
 	const configured = activeAskModel();
@@ -892,20 +904,20 @@ export async function runAskCommand(
 	const targetModel = configured || activeSpec;
 	if (!targetModel) {
 		ctx.ui.notify?.("[arnative] No active or configured Ask model available.", "error");
-		return;
+		return null;
 	}
 
 	let topic = args.trim();
 	if (!topic) {
 		const entered = ctx.mode !== "tui" && typeof ctx.ui.input === "function"
-			? await ctx.ui.input(`Ask (${targetModel})`, "")
+			? await ctx.ui.input(`${opts.pickerTitle} (${targetModel})`, "")
 			: typeof ctx.ui.custom === "function"
 				? await ctx.ui.custom<string | null>((tui, theme, _kb, done) =>
 					new InputPicker(
 						theme,
 						{
-							title: screenTitle("Ask"),
-							description: `Topic or requirements to clarify via ${targetModel}.`,
+							title: screenTitle(opts.pickerTitle),
+							description: opts.pickerDescription(targetModel),
 							legend: INPUT_LEGEND,
 						},
 						"",
@@ -914,24 +926,28 @@ export async function runAskCommand(
 							cancel: () => done(null),
 							requestRender: () => tui.requestRender(),
 						},
-						"e.g. Add caching to the API client",
+						opts.placeholder,
 						ctx.thinkingLevel,
 					),
 				)
 				: null;
-		if (!entered || !entered.trim()) return;
+		if (!entered || !entered.trim()) return null;
 		topic = entered.trim();
 	}
 
 	const resolved = await resolveQuestions(
-		{ goal: topic, ambiguities: [topic] },
+		{
+			goal: topic,
+			ambiguities: [topic],
+			...(opts.context?.trim() ? { context: opts.context.trim() } : {}),
+		},
 		ctx,
 		undefined,
 		{ mode: "Hybrid", modelSpec: targetModel },
 	);
 	if ("error" in resolved) {
 		ctx.ui.notify?.(`[arnative] ${resolved.message}`, "error");
-		return;
+		return null;
 	}
 
 	const { questions, delegatedModel, delegatedAction } = resolved;
@@ -942,15 +958,33 @@ export async function runAskCommand(
 	emitTerminalBell();
 	const result = await openAskQuestionsDialog(ctx, questions, { delegatedLabel });
 	if (!result) {
-		ctx.ui.notify?.("[arnative] This host cannot render the Ask dialog.", "error");
-		return;
+		ctx.ui.notify?.(`[arnative] This host cannot render the ${opts.pickerTitle} dialog.`, "error");
+		return null;
 	}
 	if (result.cancelled || result.answers.length === 0) {
-		ctx.ui.notify?.("[arnative] Ask interview cancelled.", "info");
-		return;
+		ctx.ui.notify?.(`[arnative] ${opts.pickerTitle} interview cancelled.`, "info");
+		return null;
 	}
 
-	pi.sendUserMessage(formatInterviewPrompt(topic, result));
+	return { topic, result };
+}
+
+/** Manual `/ask [topic]` command handler: authors structured questions via the configured
+ *  question model (or active session model as fallback) and feeds answers into the chat. */
+export async function runAskCommand(
+	pi: Pick<ExtensionAPI, "sendUserMessage">,
+	args: string,
+	ctx: ExtensionCommandContext,
+): Promise<void> {
+	const outcome = await runQuestionInterview(args, ctx, {
+		commandName: "/ask",
+		pickerTitle: "Ask",
+		pickerDescription: (targetModel) => `Topic or requirements to clarify via ${targetModel}.`,
+		placeholder: "e.g. Add caching to the API client",
+	});
+	if (!outcome) return;
+
+	pi.sendUserMessage(formatInterviewPrompt(outcome.topic, outcome.result));
 }
 
 // ---------------------------------------------------------------------------

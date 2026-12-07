@@ -14,6 +14,7 @@ import registerAutoCompact from "../lib/features/auto-compact.ts";
 import registerBudget from "../lib/features/budget.ts";
 import registerFooter from "../lib/features/footer.ts";
 import registerModelHeal from "../lib/features/model-heal.ts";
+import registerPlan from "../lib/features/plan.ts";
 import registerRenderCache from "../lib/features/render-cache.ts";
 import registerSectionHeaders from "../lib/features/headers.ts";
 import registerTimestamps from "../lib/features/timestamps.ts";
@@ -35,6 +36,7 @@ const FEATURES: readonly ((pi: ExtensionAPI) => void)[] = [
 	registerModelHeal,
 	registerTodos,
 	registerAskUser,
+	registerPlan,
 	registerArnative,
 ];
 
