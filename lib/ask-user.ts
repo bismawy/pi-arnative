@@ -536,6 +536,20 @@ export function formatAnswerValue(a: QuestionAnswer): string {
 	return a.answer ?? "";
 }
 
+/** Format interview answers as Markdown bullets, including any chosen preview block. */
+export function formatAnswerBullets(result: QuestionnaireResult): string[] {
+	return result.answers
+		.map((a) => {
+			const value = formatAnswerValue(a);
+			if (!value) return null;
+			const preview = a.preview
+				? `\n  Selected preview:\n${a.preview.split("\n").map((l) => `    ${l}`).join("\n")}`
+				: "";
+			return `- **${a.question}** ${value}${preview}`;
+		})
+		.filter((line): line is string => line !== null);
+}
+
 export function buildQuestionnaireResponse(
 	result: QuestionnaireResult | null | undefined,
 	questions: readonly QuestionData[],

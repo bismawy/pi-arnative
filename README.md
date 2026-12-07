@@ -46,6 +46,7 @@ Run `npm run overlay` and then `/reload` in Pi to test local changes without rei
 | `/arnative` | Open settings (Themes, Headers, Footers, Animations, Render cache, Auto-compact, Model heal, Payload limit, Providers, Usage, Budget) |
 | `/usage` | Open the token and cost dashboard |
 | `/todos` | Open the full task list recap |
+| `/plan [prompt]` | Clarify requirements and split the plan into local `AGENTS.md` and `PLAN.md` |
 | `/providers` | Manage custom providers |
 | `/model-heal` | Run `models.json` heal passes now |
 
