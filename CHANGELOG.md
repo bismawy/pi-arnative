@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **Collapsible `Images` tray below `Progress` in `Grouped` layout.** Image outputs from grouped tools now appear in a dedicated `Images · N image(s) · <dur>` box directly under `Progress` that auto-opens during active turns and auto-collapses with `Progress` after `agent_end` (while staying collapsed on settled turns unless opened). Expanding the tray keeps continuous box borders, shows Progress-style rows with per-image `[show]`/`[hide]` toggles and duration, respects Pi's own `Image width` setting, and closes on `Ctrl+O` collapse (`lib/features/progress-group.ts`, `test/progress-group.test.ts`).
+
 ## [0.20.1] - 2026-12-13
 
 ### Fixed
