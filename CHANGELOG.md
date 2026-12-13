@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Inline image previews now render below the `Progress` frame in `Grouped` layout.** Tools returning image output (e.g. reading a PNG or taking a screenshot) now display the image directly under the progress box even while the box or tool detail stays collapsed, deduplicating it when `[show]` is opened and invalidating correctly when `showImages` is toggled (`lib/features/progress-group.ts`, `test/progress-group.test.ts`).
+
 ## [0.20.0] - 2026-12-07
 
 ### Added
