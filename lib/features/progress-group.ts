@@ -19,7 +19,7 @@ import { boxRow, createHoldRepeat, inSpans, type BoxTheme, type HoldRepeat, type
 import { chatboxPrimaryPaint } from "../chatbox.ts";
 import { patchOnce } from "../patch.ts";
 import { TOOL_LAYOUT_KEY, choiceSetting } from "../preset-store.ts";
-import { activeEditDiff, expandedBoxBodyLimit, fmtMs, getToolTiming, shortPath, spinIcon, tallBoxBottomHideThreshold, type EditDiffMode } from "./tools.ts";
+import { activeEditDiff, expandedBoxBodyLimit, fmtMs, getToolTiming, isImageLine, shortPath, spinIcon, tallBoxBottomHideThreshold, type EditDiffMode } from "./tools.ts";
 
 export type ToolLayoutMode = "Grouped" | "Classic";
 export const TOOL_LAYOUT_CHOICES: readonly ToolLayoutMode[] = ["Grouped", "Classic"];
@@ -40,6 +40,11 @@ export function setToolLayout(mode: ToolLayoutMode): void {
 
 export type PhaseCategory = "explore" | "edit" | "run" | "other";
 
+export interface ImageComponentLike {
+	render: (width: number) => readonly string[];
+	pngData?: string;
+}
+
 export interface ToolLike {
 	toolName?: string;
 	toolCallId?: string;
@@ -47,6 +52,9 @@ export interface ToolLike {
 	expanded?: boolean;
 	isPartial?: boolean;
 	hideComponent?: boolean;
+	showImages?: boolean;
+	imageWidthCells?: number;
+	imageComponents?: readonly ImageComponentLike[];
 	cwd?: string;
 	result?: {
 		content?: Array<{ type?: string; text?: string }>;
@@ -773,7 +781,7 @@ export class TurnProgressBoxComponent {
 	private requestRender?: () => void;
 	private detailRenderCache = new WeakMap<
 		object,
-		{ width: number; result: unknown; expanded: boolean; editDiff: EditDiffMode; lines: string[] }
+		{ width: number; result: unknown; expanded: boolean; editDiff: EditDiffMode; showImages: boolean; lines: string[] }
 	>();
 	private frameCache: {
 		width: number;
@@ -900,17 +908,29 @@ export class TurnProgressBoxComponent {
 		for (let i = 0; i < this.items.length; i++) {
 			const item = this.items[i]!;
 			if (isToolComponent(item)) {
+				const imgs = Array.isArray(item.imageComponents) ? item.imageComponents : undefined;
+				const imgCount = imgs ? imgs.length : 0;
 				const flags =
 					(item.isPartial ? 1 : 0) |
 					(item.result ? 2 : 0) |
 					(item.result?.isError ? 4 : 0) |
 					(this.isDetailOpen(item) ? 8 : 0) |
-					(item.hideComponent ? 16 : 0);
+					(item.hideComponent ? 16 : 0) |
+					(item.showImages ? 32 : 0);
 				const dur = Math.trunc(durationMsOf(item));
 				const contentLen = Array.isArray(item.result?.content) ? item.result.content.length : 0;
 				sig = Math.imul(sig ^ flags, 0x01000193) | 0;
 				sig = Math.imul(sig ^ dur, 0x01000193) | 0;
 				sig = Math.imul(sig ^ contentLen, 0x01000193) | 0;
+				sig = Math.imul(sig ^ imgCount, 0x01000193) | 0;
+				if (typeof item.imageWidthCells === "number") {
+					sig = Math.imul(sig ^ (item.imageWidthCells | 0), 0x01000193) | 0;
+				}
+				if (imgs) {
+					for (let k = 0; k < imgs.length; k++) {
+						sig = Math.imul(sig ^ (imgs[k]?.pngData ? 1 : 0), 0x01000193) | 0;
+					}
+				}
 			} else if (isIntermediateAssistant(item)) {
 				sig = Math.imul(sig ^ (item.isStreaming ? 3 : 1), 0x01000193) | 0;
 			}
@@ -952,6 +972,25 @@ export class TurnProgressBoxComponent {
 				break;
 			}
 		}
+	}
+
+	/** Render Pi's inline image previews from grouped tools below the Progress frame so
+	 *  images stay visible when collapsed and never get clipped or boxed by `boxRow`. */
+	private collectImageLines(width: number): string[] {
+		const out: string[] = [];
+		for (const item of this.items) {
+			if (!isToolComponent(item) || item.hideComponent) continue;
+			const imgs = item.imageComponents;
+			if (!Array.isArray(imgs) || imgs.length === 0) continue;
+			for (const img of imgs) {
+				if (!img || typeof img.render !== "function") continue;
+				const rendered = img.render(width);
+				if (rendered.length > 0) {
+					out.push("", ...rendered);
+				}
+			}
+		}
+		return out;
 	}
 
 	render(width: number): string[] {
@@ -1023,7 +1062,7 @@ export class TurnProgressBoxComponent {
 			const topLine = renderTopBorder(width, headerLeft, "", dim(SHOW_LABEL), dim);
 			const summaryLine = frameRowExact(padBetween(formatCollapsedSummary(phases, th), "", inner), dim);
 			const botLine = renderBottomBorder(width, dim);
-			const lines: string[] = ["", topLine, summaryLine, botLine];
+			const lines: string[] = ["", topLine, summaryLine, botLine, ...this.collectImageLines(width)];
 			this.lastHitMap = {
 				width,
 				maxBody,
@@ -1176,13 +1215,15 @@ export class TurnProgressBoxComponent {
 				const indentCols = 2 + visibleWidth(detailIndent); // `│ ` + detailIndent
 				const detailWidth = Math.max(16, width - indentCols - 2);
 				const cachedDetail = !toolRunning ? this.detailRenderCache.get(tool) : undefined;
+				const toolShowImages = Boolean(tool.showImages);
 				let rawDetail: readonly string[];
 				if (
 					cachedDetail &&
 					cachedDetail.width === detailWidth &&
 					cachedDetail.result === tool.result &&
 					cachedDetail.expanded === detailOpen &&
-					cachedDetail.editDiff === editDiff
+					cachedDetail.editDiff === editDiff &&
+					cachedDetail.showImages === toolShowImages
 				) {
 					rawDetail = cachedDetail.lines;
 				} else {
@@ -1193,14 +1234,24 @@ export class TurnProgressBoxComponent {
 							result: tool.result,
 							expanded: detailOpen,
 							editDiff,
+							showImages: toolShowImages,
 							lines: [...rawDetail],
 						});
 					}
 				}
-				// Drop leading empty spacer line from fallback tool renderers.
+				// Drop leading empty spacer line from fallback tool renderers, and strip inline
+				// image previews already rendered below the Progress frame.
 				let startIdx = 0;
 				while (startIdx < rawDetail.length && stripAnsi(rawDetail[startIdx]!).trim() === "") startIdx += 1;
-				const detailLines = rawDetail.slice(startIdx);
+				let endIdx = rawDetail.length;
+				if (Array.isArray(tool.imageComponents) && tool.imageComponents.length > 0) {
+					const firstImg = rawDetail.findIndex(isImageLine);
+					if (firstImg >= 0) {
+						endIdx = firstImg;
+						while (endIdx > startIdx && stripAnsi(rawDetail[endIdx - 1]!).trim() === "") endIdx -= 1;
+					}
+				}
+				const detailLines = rawDetail.slice(startIdx, endIdx);
 				if (detailLines.length > 0) {
 					const startBodyRow = bodyLines.length;
 					for (const dl of detailLines) {
@@ -1257,6 +1308,8 @@ export class TurnProgressBoxComponent {
 		const botLine = renderBottomBorder(width, dim, botCenter);
 		const lines: string[] = ["", topLine, ...visibleBody, botLine];
 		const botRow = lines.length - 1;
+		const imageLines = this.collectImageLines(width);
+		if (imageLines.length > 0) lines.push(...imageLines);
 
 		const headerBoxToggleSpans = [
 			...buttonSpan(topLine, 1, HIDE_LABEL, width - 1),

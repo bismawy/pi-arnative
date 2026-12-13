@@ -960,3 +960,84 @@ test("setEditDiff switches Split and Unified live inside Progress without /reloa
 		}
 	});
 });
+
+test("grouped tool image previews render below Progress when collapsed and deduplicate when expanded", () => {
+	withEnv(() => {
+		const chat = new Container();
+		attachChatContainer(chat);
+		const kittySeq = "\x1b_Ga=T,f=100,i=7;AAAA\x1b\\";
+		const itermSeq = "\x1b[2A\x1b]1337;File=inline=1:BBBB\x07";
+		const t1 = makeTool("read", "img-1", { path: "/tmp/shot.png" }, { text: "Read image file [image/png]", durationMs: 8 });
+		const t2 = makeTool("take_screenshot", "img-2", {}, { text: "Screenshot captured", durationMs: 14 });
+		// Simulate Pi's ToolExecutionComponent on an image-capable terminal (Kitty/iTerm2):
+		// updateDisplay() keeps imageComponents populated across setExpanded() while showImages is true.
+		const img1 = { render: () => [kittySeq, "", ""] };
+		const img2 = { render: () => ["", "", itermSeq] };
+		const syncImages = (tool: ToolExecutionComponent, img: { render: (w: number) => string[] }) => {
+			const rec = tool as unknown as {
+				showImages: boolean;
+				imageComponents: Array<{ render: (w: number) => string[] }>;
+				updateDisplay?: () => void;
+			};
+			rec.showImages = true;
+			rec.imageComponents = [img];
+			const origUpdate = rec.updateDisplay?.bind(tool);
+			rec.updateDisplay = () => {
+				origUpdate?.();
+				rec.imageComponents = rec.showImages ? [img] : [];
+			};
+		};
+		syncImages(t1, img1);
+		t1.render = () =>
+			(t1 as unknown as { showImages: boolean }).showImages
+				? ["╭─ read /tmp/shot.png ─╮", "│ Read image file      │", "╰──────────────────────╯", "", kittySeq, "", ""]
+				: ["╭─ read /tmp/shot.png ─╮", "│ Read image file      │", "╰──────────────────────╯"];
+		syncImages(t2, img2);
+		t2.render = () =>
+			(t2 as unknown as { showImages: boolean }).showImages
+				? ["╭─ take_screenshot ─╮", "│ Screenshot ok     │", "╰───────────────────╯", "", "", "", itermSeq]
+				: ["╭─ take_screenshot ─╮", "│ Screenshot ok     │", "╰───────────────────╯"];
+		chat.addChild(t1);
+		chat.addChild(t2);
+
+		// 1. Collapsed Progress box still renders both images below its bottom border without clicks.
+		let lines = chat.render(96);
+		let botIdx = lines.findIndex((l) => stripAnsi(l).startsWith("╰") && stripAnsi(l).endsWith("╯"));
+		assert.ok(botIdx > 0, "collapsed Progress box renders bottom border");
+		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 1, "kitty image renders once when collapsed");
+		assert.equal(lines.filter((l) => l.includes(itermSeq)).length, 1, "iTerm2 image renders once when collapsed");
+		assert.ok(lines.findIndex((l) => l.includes(kittySeq)) > botIdx, "kitty image renders below Progress frame");
+		assert.ok(lines.findIndex((l) => l.includes(itermSeq)) > botIdx, "iTerm2 image renders below Progress frame");
+
+		// 2. Expand Progress box -> expand phase -> open tool [show]: images stay below botLine and do not duplicate inside boxRow.
+		const openRow = lines.findIndex((l) => stripAnsi(l).includes("╭─ Progress ·") && stripAnsi(l).includes("[show]"));
+		const openCol = stripAnsi(lines[openRow]!).lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", openCol + 2, openRow, 96, lines.length)));
+		chat.handleMouse(mouseAt("release", openCol + 2, openRow, 96, lines.length));
+
+		lines = chat.render(96);
+		const phaseRow = lines.findIndex((l) => stripAnsi(l).includes("shot.png") || stripAnsi(l).includes("Explored") || stripAnsi(l).includes("Read"));
+		assert.ok(phaseRow >= 0);
+		assert.ok(chat.handleMouse(mouseAt("press", 4, phaseRow, 96, lines.length)));
+		chat.handleMouse(mouseAt("release", 4, phaseRow, 96, lines.length));
+
+		lines = chat.render(96);
+		const toolRow = lines.findIndex((l) => stripAnsi(l).includes("shot.png") && stripAnsi(l).includes("[show]"));
+		assert.ok(toolRow >= 0);
+		const toolShowCol = stripAnsi(lines[toolRow]!).lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", toolShowCol + 2, toolRow, 96, lines.length)));
+		chat.handleMouse(mouseAt("release", toolShowCol + 2, toolRow, 96, lines.length));
+
+		lines = chat.render(96);
+		botIdx = lines.findIndex((l) => stripAnsi(l).startsWith("╰") && stripAnsi(l).endsWith("╯"));
+		assert.ok(lines.some((l) => stripAnsi(l).includes("Read image file")), "expanded tool text detail renders inside Progress");
+		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 1, "kitty image does not duplicate inside boxRow when [show] is open");
+		assert.ok(lines.findIndex((l) => l.includes(kittySeq)) > botIdx, "kitty image remains outside Progress frame");
+
+		// 3. Turning showImages off invalidates cache and removes image rows on next render.
+		t1.setShowImages(false);
+		lines = chat.render(96);
+		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 0, "turning showImages off removes kitty image on next render");
+	});
+});
+
