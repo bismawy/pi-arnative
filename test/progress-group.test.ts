@@ -961,7 +961,7 @@ test("setEditDiff switches Split and Unified live inside Progress without /reloa
 	});
 });
 
-test("grouped tool image previews render below Progress when collapsed and deduplicate when expanded", () => {
+test("grouped tool image previews render in a collapsible Images tray below Progress and deduplicate when expanded", () => {
 	withEnv(() => {
 		const chat = new Container();
 		attachChatContainer(chat);
@@ -971,7 +971,14 @@ test("grouped tool image previews render below Progress when collapsed and dedup
 		const t2 = makeTool("take_screenshot", "img-2", {}, { text: "Screenshot captured", durationMs: 14 });
 		// Simulate Pi's ToolExecutionComponent on an image-capable terminal (Kitty/iTerm2):
 		// updateDisplay() keeps imageComponents populated across setExpanded() while showImages is true.
-		const img1 = { render: () => [kittySeq, "", ""] };
+		let lastObservedMaxWidth: number | undefined;
+		const img1 = {
+			options: { maxWidthCells: 60 },
+			render: () => {
+				lastObservedMaxWidth = img1.options.maxWidthCells;
+				return [kittySeq, "", ""];
+			},
+		};
 		const img2 = { render: () => ["", "", itermSeq] };
 		const syncImages = (tool: ToolExecutionComponent, img: { render: (w: number) => string[] }) => {
 			const rec = tool as unknown as {
@@ -1000,16 +1007,57 @@ test("grouped tool image previews render below Progress when collapsed and dedup
 		chat.addChild(t1);
 		chat.addChild(t2);
 
-		// 1. Collapsed Progress box still renders both images below its bottom border without clicks.
+		// 1. By default the Images tray below Progress is collapsed: mirrors Progress header (Images · 2 images · 22ms [show]).
 		let lines = chat.render(96);
 		let botIdx = lines.findIndex((l) => stripAnsi(l).startsWith("╰") && stripAnsi(l).endsWith("╯"));
+		const trayHeaderRow = lines.findIndex((l) => stripAnsi(l).includes("╭─ Images · 2 images · 22ms") && stripAnsi(l).includes("[show]"));
 		assert.ok(botIdx > 0, "collapsed Progress box renders bottom border");
-		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 1, "kitty image renders once when collapsed");
-		assert.equal(lines.filter((l) => l.includes(itermSeq)).length, 1, "iTerm2 image renders once when collapsed");
-		assert.ok(lines.findIndex((l) => l.includes(kittySeq)) > botIdx, "kitty image renders below Progress frame");
-		assert.ok(lines.findIndex((l) => l.includes(itermSeq)) > botIdx, "iTerm2 image renders below Progress frame");
+		assert.ok(trayHeaderRow > botIdx, "Images tray renders below Progress frame with count and duration");
+		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 0, "kitty image stays hidden while Images tray is collapsed");
+		assert.equal(lines.filter((l) => l.includes(itermSeq)).length, 0, "iTerm2 image stays hidden while Images tray is collapsed");
 
-		// 2. Expand Progress box -> expand phase -> open tool [show]: images stay below botLine and do not duplicate inside boxRow.
+		// 2. Clicking [show] on the Images tray expands both images at natural width inside continuous side borders with Progress-style rows.
+		const trayShowCol = stripAnsi(lines[trayHeaderRow]!).lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", trayShowCol + 2, trayHeaderRow, 96, lines.length)));
+		chat.handleMouse(mouseAt("release", trayShowCol + 2, trayHeaderRow, 96, lines.length));
+
+		lines = chat.render(96);
+		botIdx = lines.findIndex((l) => stripAnsi(l).startsWith("╰") && stripAnsi(l).endsWith("╯"));
+		const expandedTrayTop = lines.findIndex((l) => stripAnsi(l).includes("╭─ Images · 2 images · 22ms") && stripAnsi(l).includes("[hide]"));
+		assert.ok(expandedTrayTop > botIdx, "Images tray header switches to [hide]");
+		assert.equal(lastObservedMaxWidth, 60, "Images tray respects Pi's own Image width setting without overriding maxWidthCells");
+		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 1, "kitty image renders once when Images tray is open");
+		assert.equal(lines.filter((l) => l.includes(itermSeq)).length, 1, "iTerm2 image renders once when Images tray is open");
+		const kittyRow = lines.findIndex((l) => l.includes(kittySeq));
+		assert.ok(kittyRow > botIdx, "kitty image renders below Progress frame");
+		assert.ok(lines[kittyRow]!.includes("│") && lines[kittyRow]!.endsWith("│"), "kitty image row keeps continuous left and right box borders");
+		// Every non-image row inside the expanded Images tray keeps full-width left & right borders.
+		for (let r = expandedTrayTop + 1; r < lines.length - 1; r++) {
+			const p = stripAnsi(lines[r]!);
+			assert.ok(p.startsWith("│"), `Images tray row ${r} starts with left border`);
+			if (!lines[r]!.includes(itermSeq)) {
+				assert.ok(p.endsWith("│"), `Images tray row ${r} ends with right border`);
+			}
+		}
+
+		// 2b. Clicking the per-image row (`▾ ✓ read ... 8ms · [hide]`) collapses/re-opens that single image independently.
+		const item1Row = lines.findIndex((l) => stripAnsi(l).includes("✓ read") && stripAnsi(l).includes("8ms · [hide]"));
+		assert.ok(item1Row > expandedTrayTop, "image item 1 renders Progress-style row with status, duration, and [hide]");
+		chat.handleMouse(mouseAt("press", 10, item1Row, 96, lines.length));
+		chat.handleMouse(mouseAt("release", 10, item1Row, 96, lines.length));
+		assert.ok(chat.handleMouse(mouseAt("click", 10, item1Row, 96, lines.length)));
+		lines = chat.render(96);
+		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 0, "clicking item 1 row hides only image 1");
+		assert.equal(lines.filter((l) => l.includes(itermSeq)).length, 1, "image 2 stays visible when image 1 is hidden");
+		assert.ok(stripAnsi(lines[item1Row]!).includes("8ms · [show]"), "collapsed item 1 row flips hint to [show] while keeping duration");
+		// Re-open item 1 via its [show] button.
+		const item1ShowCol = stripAnsi(lines[item1Row]!).lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", item1ShowCol + 2, item1Row, 96, lines.length)));
+		chat.handleMouse(mouseAt("release", item1ShowCol + 2, item1Row, 96, lines.length));
+		lines = chat.render(96);
+		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 1, "clicking item 1 [show] restores image 1");
+
+		// 3. Expand Progress box -> expand phase -> open tool [show]: images stay in the tray below botLine and do not duplicate inside boxRow.
 		const openRow = lines.findIndex((l) => stripAnsi(l).includes("╭─ Progress ·") && stripAnsi(l).includes("[show]"));
 		const openCol = stripAnsi(lines[openRow]!).lastIndexOf("[show]");
 		assert.ok(chat.handleMouse(mouseAt("press", openCol + 2, openRow, 96, lines.length)));
@@ -1034,10 +1082,76 @@ test("grouped tool image previews render below Progress when collapsed and dedup
 		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 1, "kitty image does not duplicate inside boxRow when [show] is open");
 		assert.ok(lines.findIndex((l) => l.includes(kittySeq)) > botIdx, "kitty image remains outside Progress frame");
 
-		// 3. Turning showImages off invalidates cache and removes image rows on next render.
+		// 4. Turning showImages off invalidates cache and removes image rows on next render.
 		t1.setShowImages(false);
 		lines = chat.render(96);
 		assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 0, "turning showImages off removes kitty image on next render");
+		assert.ok(lines.some((l) => stripAnsi(l).includes("╭─ Images · 1 image · 14ms")), "Images header updates count and duration when t1 hides images");
+
+		// 5. Clicking [hide] collapses the Images tray again, and Ctrl+O collapse also closes an open Images tray.
+		const trayHideRow = lines.findIndex((l) => stripAnsi(l).includes("╭─ Images · 1 image · 14ms") && stripAnsi(l).includes("[hide]"));
+		const trayHideCol = stripAnsi(lines[trayHideRow]!).lastIndexOf("[hide]");
+		assert.ok(chat.handleMouse(mouseAt("press", trayHideCol + 2, trayHideRow, 96, lines.length)));
+		chat.handleMouse(mouseAt("release", trayHideCol + 2, trayHideRow, 96, lines.length));
+		lines = chat.render(96);
+		assert.equal(lines.filter((l) => l.includes(itermSeq)).length, 0, "clicking [hide] collapses Images tray");
+
+		// Re-open Images tray and verify Ctrl+O collapse (`syncProgressBoxesExpanded(..., false)`) closes it.
+		const reopenRow = lines.findIndex((l) => stripAnsi(l).includes("╭─ Images · 1 image · 14ms") && stripAnsi(l).includes("[show]"));
+		const reopenCol = stripAnsi(lines[reopenRow]!).lastIndexOf("[show]");
+		assert.ok(chat.handleMouse(mouseAt("press", reopenCol + 2, reopenRow, 96, lines.length)));
+		chat.handleMouse(mouseAt("release", reopenCol + 2, reopenRow, 96, lines.length));
+		lines = chat.render(96);
+		assert.equal(lines.filter((l) => l.includes(itermSeq)).length, 1, "Images tray re-opens via [show]");
+		syncProgressBoxesExpanded(chat.children, false);
+		lines = chat.render(96);
+		assert.equal(lines.filter((l) => l.includes(itermSeq)).length, 0, "Ctrl+O collapse closes open Images tray");
+	});
+});
+
+test("Images tray auto-opens during active agent turn and auto-collapses after agent_end delay", async () => {
+	await withEnvAsync(async () => {
+		__test.setAutoCollapseDelayMs(40);
+		try {
+			const chat = new Container();
+			attachChatContainer(chat);
+			const kittySeq = "\x1b_Ga=T,f=100,i=9;CCCC\x1b\\";
+			const t1 = makeTool("read", "img-auto-1", { path: "/tmp/live.png" });
+			const rec = t1 as unknown as {
+				showImages: boolean;
+				imageComponents: Array<{ render: (w: number) => string[] }>;
+				updateDisplay?: () => void;
+			};
+			rec.showImages = true;
+			const origUpdate = rec.updateDisplay?.bind(t1);
+			rec.updateDisplay = () => {
+				origUpdate?.();
+				rec.imageComponents = t1.result && rec.showImages ? [{ render: () => [kittySeq, ""] }] : [];
+			};
+			chat.addChild(t1);
+
+			__test.onProgressAgentStart();
+			chat.render(96);
+
+			// Tool finishes mid-run with an image -> Images tray auto-opens while turn is active.
+			t1.updateResult({ content: [{ type: "text", text: "Read image" }], isError: false, durationMs: 12 } as never, false);
+			let lines = chat.render(96);
+			assert.ok(lines.some((l) => stripAnsi(l).includes("╭─ Images · 1 image · 12ms") && stripAnsi(l).includes("[hide]")), "Images tray auto-opens during active turn");
+			assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 1, "image renders while turn is active");
+
+			// agent_end -> stays open briefly, then auto-collapses with Progress after delay.
+			__test.onProgressAgentEnd();
+			lines = chat.render(96);
+			assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 1, "Images tray stays open during post-agent_end grace delay");
+
+			await new Promise((r) => setTimeout(r, 70));
+			lines = chat.render(96);
+			assert.ok(lines.some((l) => stripAnsi(l).includes("╭─ Images · 1 image · 12ms") && stripAnsi(l).includes("[show]")), "Images tray auto-collapses after agent_end delay");
+			assert.equal(lines.filter((l) => l.includes(kittySeq)).length, 0, "image hides after auto-collapse");
+		} finally {
+			__test.setAutoCollapseDelayMs(__test.DEFAULT_AUTO_COLLAPSE_DELAY_MS);
+			__test.onProgressSessionReset();
+		}
 	});
 });
 

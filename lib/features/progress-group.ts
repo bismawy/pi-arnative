@@ -99,6 +99,10 @@ export interface TurnBoxState {
 	detailOpen: WeakMap<object, boolean>;
 	/** Explicit user override for whole-box open/collapsed state; undefined auto-opens while running and collapses after agent_end delay. */
 	boxExpanded?: boolean;
+	/** Explicit user override for the image tray below the Progress box; defaults to collapsed (false). */
+	imagesExpanded?: boolean;
+	/** Per-image open/collapsed overrides inside the expanded Images tray (keyed by index; defaults to open when tray opens). */
+	imageItemOverrides?: Map<number, boolean>;
 	/** Holds the box open across inter-tool gaps until the whole agent run ends and its auto-collapse delay elapses. */
 	autoHoldOpen?: boolean;
 	/** Header [expand all] / [collapse all] override. */
@@ -129,6 +133,22 @@ interface HitDetailRegion {
 	tool: ToolLike;
 }
 
+interface ImageTrayEntry {
+	tool: ToolLike;
+	name: string;
+	target: string;
+	label: string;
+	durationMs: number;
+	isError: boolean;
+	component: ImageComponentLike;
+}
+
+interface HitImageItemRow {
+	row: number;
+	imageIndex: number;
+	hintSpans: TextSpan[];
+}
+
 interface RenderedHitMap {
 	width: number;
 	maxBody: number;
@@ -136,6 +156,10 @@ interface RenderedHitMap {
 	summaryRow: number | null;
 	headerBoxToggleSpans: TextSpan[];
 	headerToggleSpans: TextSpan[];
+	imagesToggleSpans: TextSpan[];
+	imagesRow: number | null;
+	imagesExpanded: boolean;
+	imageItems: HitImageItemRow[];
 	scrollUpSpans: TextSpan[];
 	scrollDownSpans: TextSpan[];
 	scrollOffset: number;
@@ -974,23 +998,119 @@ export class TurnProgressBoxComponent {
 		}
 	}
 
-	/** Render Pi's inline image previews from grouped tools below the Progress frame so
-	 *  images stay visible when collapsed and never get clipped or boxed by `boxRow`. */
-	private collectImageLines(width: number): string[] {
-		const out: string[] = [];
+	/** Collect grouped tools' Pi inline image components with compact source metadata. */
+	private collectImages(): ImageTrayEntry[] {
+		const out: ImageTrayEntry[] = [];
 		for (const item of this.items) {
 			if (!isToolComponent(item) || item.hideComponent) continue;
 			const imgs = item.imageComponents;
 			if (!Array.isArray(imgs) || imgs.length === 0) continue;
+			const name = friendlyToolName(item.toolName);
+			const target = targetLabelOf(item);
+			const label = target ? `${name} ${target}` : name;
+			const durationMs = durationMsOf(item);
+			const isError = Boolean(item.result?.isError);
 			for (const img of imgs) {
 				if (!img || typeof img.render !== "function") continue;
-				const rendered = img.render(width);
-				if (rendered.length > 0) {
-					out.push("", ...rendered);
-				}
+				out.push({ tool: item, name, target, label, durationMs, isError, component: img });
 			}
 		}
 		return out;
+	}
+
+	/** Render a dedicated collapsible `Images · N · <dur>` tray below the Progress frame.
+	 *  Structure mirrors Progress (`▸/▾ ✓ tool target   dur · [show]/[hide]`) with continuous
+	 *  side borders, letting Pi's own `Image width` setting control image sizing.
+	 *  Auto-opens during active agent turns (`autoOpen`) and collapses after `agent_end`
+	 *  unless the user explicitly toggled `[show]`/`[hide]`. */
+	private renderImageTray(
+		width: number,
+		startRow: number,
+		th: BoxTheme | undefined,
+		autoOpen: boolean,
+	): { lines: string[]; row: number | null; toggleSpans: TextSpan[]; expanded: boolean; items: HitImageItemRow[] } {
+		const entries = this.collectImages();
+		if (entries.length === 0) {
+			return { lines: [], row: null, toggleSpans: [], expanded: false, items: [] };
+		}
+		const expanded = this.state.imagesExpanded ?? autoOpen;
+		const fg = (color: string, text: string) => (th ? th.fg(color, text) : text);
+		const dim = (text: string) => fg("dim", text);
+		const soft = softOf(th);
+		const bold = (text: string) => (th?.bold ? th.bold(text) : text);
+		const inner = Math.max(0, width - 4);
+		const countText = `${entries.length} ${entries.length === 1 ? "image" : "images"}`;
+		const seenTools = new Set<ToolLike>();
+		let totalMs = 0;
+		for (const e of entries) {
+			if (seenTools.has(e.tool)) continue;
+			seenTools.add(e.tool);
+			totalMs += e.durationMs;
+		}
+		const headerMeta = [fg("muted", countText), totalMs > 0 ? dim(fmtMs(totalMs)) : ""].filter(Boolean).join(dim(" · "));
+		const leftTitle = `${fg("accent", bold("Images"))}${dim(" · ")}${headerMeta}`;
+		const labelText = expanded ? HIDE_LABEL : SHOW_LABEL;
+		const topLine = renderTopBorder(width, leftTitle, "", dim(labelText), dim);
+		const lines: string[] = [topLine];
+		const headerRow = startRow;
+		const toggleSpans = buttonSpan(topLine, headerRow, labelText, width - 1);
+
+		if (!expanded) {
+			const uniqueLabels: string[] = [];
+			for (const e of entries) {
+				if (!uniqueLabels.includes(e.label)) uniqueLabels.push(e.label);
+			}
+			const preview = uniqueLabels.slice(0, 3).join(", ") + (uniqueLabels.length > 3 ? ` +${uniqueLabels.length - 3}` : "");
+			const summaryLine = frameRowExact(padBetween(soft(preview), "", inner), dim);
+			const botLine = renderBottomBorder(width, dim);
+			lines.push(summaryLine, botLine);
+			return { lines, row: startRow + 1, toggleSpans, expanded: false, items: [] };
+		}
+
+		const items: HitImageItemRow[] = [];
+		const imgWidth = Math.max(8, inner);
+		const emptyBorderRow = `${dim("│")} ${" ".repeat(inner)} ${dim("│")}`;
+		for (let idx = 0; idx < entries.length; idx++) {
+			const entry = entries[idx]!;
+			const itemOpen = this.state.imageItemOverrides?.get(idx) ?? true;
+			const arrow = itemOpen ? fg("accent", "▾") : dim("▸");
+			const statusIcon = entry.isError ? fg("error", "✗") : fg("success", "✓");
+			const itemHint = itemOpen ? HIDE_LABEL : SHOW_LABEL;
+			const itemDur = fmtMs(entry.durationMs || undefined);
+			const itemRight = dim([itemDur, itemHint].filter(Boolean).join(" · "));
+			const itemRowIndex = startRow + lines.length;
+			const targetStyled = entry.target ? ` ${soft(entry.target)}` : "";
+			const itemLeft = `${arrow} ${statusIcon} ${fg("accent", entry.name)}${targetStyled}`;
+			const itemLine = frameRowExact(padBetween(itemLeft, itemRight, inner), dim);
+			lines.push(itemLine);
+			items.push({
+				row: itemRowIndex,
+				imageIndex: idx,
+				hintSpans: buttonSpan(itemLine, itemRowIndex, itemHint, width - 1),
+			});
+
+			if (!itemOpen) continue;
+			const rendered = entry.component.render(imgWidth);
+			for (const imgLine of rendered) {
+				if (isImageLine(imgLine)) {
+					// Preserve Kitty/iTerm2 escape sequences verbatim (no truncateToWidth),
+					// while keeping left/right box borders continuous around the image.
+					// Kitty C=1 does not move the cursor, so move to the right border column via CHA.
+					if (imgLine.includes("\x1b_G")) {
+						lines.push(`${dim("│")} ${imgLine}\x1b[${width}G${dim("│")}`);
+					} else {
+						lines.push(`${dim("│")} ${imgLine}`);
+					}
+				} else if (stripAnsi(imgLine).trim() === "") {
+					lines.push(emptyBorderRow);
+				} else {
+					lines.push(boxRow(imgLine, width, dim));
+				}
+			}
+			if (idx < entries.length - 1) lines.push(emptyBorderRow);
+		}
+		lines.push(renderBottomBorder(width, dim));
+		return { lines, row: headerRow, toggleSpans, expanded: true, items };
 	}
 
 	render(width: number): string[] {
@@ -1045,7 +1165,8 @@ export class TurnProgressBoxComponent {
 		}
 		const expandedFlags = phases.map((p, i) => this.isPhaseExpanded(p, i, phases.length));
 		const allExpanded = expandedFlags.every(Boolean);
-		const boxExpanded = this.state.boxExpanded ?? (anyRunning || Boolean(this.state.autoHoldOpen));
+		const autoOpen = anyRunning || Boolean(this.state.autoHoldOpen);
+		const boxExpanded = this.state.boxExpanded ?? autoOpen;
 
 		const stepCount = `${totalTools} ${totalTools === 1 ? "step" : "steps"}`;
 		const headerMeta = [
@@ -1062,7 +1183,9 @@ export class TurnProgressBoxComponent {
 			const topLine = renderTopBorder(width, headerLeft, "", dim(SHOW_LABEL), dim);
 			const summaryLine = frameRowExact(padBetween(formatCollapsedSummary(phases, th), "", inner), dim);
 			const botLine = renderBottomBorder(width, dim);
-			const lines: string[] = ["", topLine, summaryLine, botLine, ...this.collectImageLines(width)];
+			const lines: string[] = ["", topLine, summaryLine, botLine];
+			const imageTray = this.renderImageTray(width, lines.length, th, autoOpen);
+			if (imageTray.lines.length > 0) lines.push(...imageTray.lines);
 			this.lastHitMap = {
 				width,
 				maxBody,
@@ -1070,6 +1193,10 @@ export class TurnProgressBoxComponent {
 				summaryRow: 2,
 				headerBoxToggleSpans: buttonSpan(topLine, 1, SHOW_LABEL, width - 1),
 				headerToggleSpans: [],
+				imagesToggleSpans: imageTray.toggleSpans,
+				imagesRow: imageTray.row,
+				imagesExpanded: imageTray.expanded,
+				imageItems: imageTray.items,
 				scrollUpSpans: [],
 				scrollDownSpans: [],
 				scrollOffset: 0,
@@ -1308,8 +1435,8 @@ export class TurnProgressBoxComponent {
 		const botLine = renderBottomBorder(width, dim, botCenter);
 		const lines: string[] = ["", topLine, ...visibleBody, botLine];
 		const botRow = lines.length - 1;
-		const imageLines = this.collectImageLines(width);
-		if (imageLines.length > 0) lines.push(...imageLines);
+		const imageTray = this.renderImageTray(width, lines.length, th, autoOpen);
+		if (imageTray.lines.length > 0) lines.push(...imageTray.lines);
 
 		const headerBoxToggleSpans = [
 			...buttonSpan(topLine, 1, HIDE_LABEL, width - 1),
@@ -1357,6 +1484,10 @@ export class TurnProgressBoxComponent {
 			summaryRow: null,
 			headerBoxToggleSpans,
 			headerToggleSpans,
+			imagesToggleSpans: imageTray.toggleSpans,
+			imagesRow: imageTray.row,
+			imagesExpanded: imageTray.expanded,
+			imageItems: imageTray.items,
 			scrollUpSpans,
 			scrollDownSpans,
 			scrollOffset: offset,
@@ -1396,6 +1527,12 @@ export class TurnProgressBoxComponent {
 		}
 		this.state.phaseOverrides.set(hitPhase.phaseIndex, nextExp);
 		return true;
+	}
+
+	private toggleImageItem(imageIndex: number): void {
+		const map = (this.state.imageItemOverrides ??= new Map());
+		const cur = map.get(imageIndex) ?? true;
+		map.set(imageIndex, !cur);
 	}
 
 	private toggleTool(hit: RenderedHitMap, hitTool: HitToolRow): void {
@@ -1469,6 +1606,10 @@ export class TurnProgressBoxComponent {
 
 		const onHeaderBoxToggle = inSpans(hit.headerBoxToggleSpans, event.y, event.x);
 		const onHeaderToggle = inSpans(hit.headerToggleSpans, event.y, event.x);
+		const onImagesToggle = inSpans(hit.imagesToggleSpans, event.y, event.x);
+		const hitImageItem = hit.imageItems.find((it) => it.row === event.y);
+		const onImageItemHint = hitImageItem ? inSpans(hitImageItem.hintSpans, event.y, event.x) : false;
+		const onImageItemChevron = Boolean(hitImageItem && event.x >= 1 && event.x <= 5);
 		const onScrollUp = inSpans(hit.scrollUpSpans, event.y, event.x);
 		const onScrollDown = inSpans(hit.scrollDownSpans, event.y, event.x);
 		const hitPhase = hit.phases.find((p) => p.row === event.y);
@@ -1477,8 +1618,8 @@ export class TurnProgressBoxComponent {
 		const onToolHint = hitTool ? inSpans(hitTool.hintSpans, event.y, event.x) : false;
 
 		// Explicit controls ([show], [hide], [expand all], [collapse all], ↑/↓ N more, and
-		// phase ▸/▾ chevron) act immediately on left press so 1-cell drift never drops the action.
-		if ((onHeaderBoxToggle || onHeaderToggle || onScrollUp || onScrollDown || onToolHint || onPhaseChevron) && event.type === "press" && event.button === "left") {
+		// phase/image ▸/▾ chevron) act immediately on left press so 1-cell drift never drops the action.
+		if ((onHeaderBoxToggle || onHeaderToggle || onImagesToggle || onImageItemHint || onImageItemChevron || onScrollUp || onScrollDown || onToolHint || onPhaseChevron) && event.type === "press" && event.button === "left") {
 			if (onScrollUp || onScrollDown) {
 				const dir: -1 | 1 = onScrollUp ? -1 : 1;
 				const next = Math.max(0, Math.min(hit.maxOffset, hit.scrollOffset + dir * Math.max(1, hit.scrollStep)));
@@ -1488,7 +1629,11 @@ export class TurnProgressBoxComponent {
 				this.bumpAndRequestRender();
 				return { handled: true, render: true };
 			}
-			if (onHeaderBoxToggle) {
+			if (onImagesToggle) {
+				this.state.imagesExpanded = !hit.imagesExpanded;
+			} else if ((onImageItemHint || onImageItemChevron) && hitImageItem) {
+				this.toggleImageItem(hitImageItem.imageIndex);
+			} else if (onHeaderBoxToggle) {
 				const nextBox = !hit.boxExpanded;
 				this.state.boxExpanded = nextBox;
 				this.state.autoHoldOpen = false;
@@ -1522,6 +1667,16 @@ export class TurnProgressBoxComponent {
 
 		// Row body clicks act on single left click so drag-to-select still works for copying text.
 		if (event.type === "click" && event.button === "left" && (event.clickCount ?? 1) === 1) {
+			if (!hit.imagesExpanded && hit.imagesRow === event.y) {
+				this.state.imagesExpanded = true;
+				this.bumpAndRequestRender();
+				return { handled: true, render: true };
+			}
+			if (hitImageItem) {
+				this.toggleImageItem(hitImageItem.imageIndex);
+				this.bumpAndRequestRender();
+				return { handled: true, render: true };
+			}
 			if (!hit.boxExpanded && hit.summaryRow === event.y) {
 				this.state.boxExpanded = true;
 				this.state.autoHoldOpen = false;
@@ -1655,6 +1810,10 @@ export function syncProgressBoxesExpanded(children: readonly unknown[], expanded
 		state.phaseOverrides.clear();
 		state.detailOpen = new WeakMap();
 		state.boxExpanded = expanded;
+		if (!expanded) {
+			state.imagesExpanded = false;
+			state.imageItemOverrides?.clear();
+		}
 		state.autoHoldOpen = false;
 		state.allOverride = expanded;
 		state.scrollOffset = expanded ? 0 : null;
