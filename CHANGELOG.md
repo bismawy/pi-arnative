@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`ask_user_question` prompt guideline now permits confirmation stops.** Updated `ASK_PROMPT_GUIDELINES` so agents stopping for user confirmation can invoke `ask_user_question` without conflicting with the previous blanket ban on trivial confirmations (`lib/ask-user.ts`).
+
 ## [0.20.2] - 2026-12-14
 
 ### Changed

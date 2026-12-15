@@ -182,7 +182,7 @@ export const ASK_PROMPT_SNIPPET =
 	"Ask the user 1-4 structured, decision-focused questions (2-4 options each) when requirements are genuinely ambiguous";
 
 export const ASK_PROMPT_GUIDELINES: string[] = [
-	"Use ask_user_question only when unresolved decisions meaningfully change implementation — never for trivial confirmations or facts you can verify in the repo.",
+	"Use ask_user_question when unresolved decisions meaningfully change implementation or when stopping for user confirmation — never for facts you can verify in the repo or routine steps you can execute directly.",
 	`Provide 1-${MAX_QUESTIONS} questions with ${MIN_OPTIONS}-${MAX_OPTIONS} concrete options each (or pass goal + ambiguities when delegating to a configured question model). Put the best default first with "(Recommended)" and state the real trade-off in description.`,
 	`Never author "Other" or "${CUSTOM_ROW_LABEL}" options — a custom free-text row is appended automatically. Use preview (markdown) only when visual/code comparison clarifies the choice (single-select only).`,
 	"Group all clarifying questions into one ask_user_question call instead of stacking multiple back-to-back calls.",
