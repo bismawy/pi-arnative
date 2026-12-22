@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.20.4] - 2026-12-22
+
 ### Fixed
 - **Pi 1.11.0 `Container.childLines` compatibility in `render-cache.ts`.** Pi 1.11.0 replaced the flat `{ width, children, parts, lines }` layout object with a `ChildLines` class using `entries`, `height`, and scroll-anchor methods, causing `dispatchMouseToChildLines` to throw `Cannot read properties of undefined (reading '0')` on mouse events. `render-cache.ts` now constructs Pi's native `ChildLines` instance when available, preserving reference equality on cache hits for resize scroll anchoring and self-healing stale legacy layouts after `/reload`, while keeping the `{ width, children, parts, lines }` fallback for Pi 1.6 to 1.10 (`lib/features/render-cache.ts`, `test/pi-compat-contract.test.ts`).
 
