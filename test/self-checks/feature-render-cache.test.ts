@@ -76,7 +76,7 @@ test("lib/features/render-cache.ts self-check", async () => {
 	assert(
 		container.childLines?.width === 80 &&
 			container.childLines.children.length === 2 &&
-			container.childLines.parts.length === 2 &&
+			container.childLines.parts?.length === 2 &&
 			container.childLines.lines === out2,
 		"Pi 1.6.0+ childLines preserved on container hit",
 	);
