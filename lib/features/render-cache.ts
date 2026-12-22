@@ -81,6 +81,7 @@ interface ContainerCacheEntry {
 	parts: Array<readonly string[]>;
 	lines: string[];
 	mouseChildren: Array<{ component: unknown; height: number }>;
+	childLines: ContainerChildLines;
 }
 
 /**
@@ -105,6 +106,7 @@ interface DynamicFrameEntry {
 	parts: Array<readonly string[]>;
 	lines: string[];
 	mouseChildren: Array<{ component: unknown; height: number }>;
+	childLines: ContainerChildLines;
 }
 
 const MAX_WIDTH_ENTRIES = 3;
@@ -310,12 +312,101 @@ function attachChildHooks(child: unknown): void {
 	}
 }
 
+export interface ContainerChildLines {
+	readonly width: number;
+	readonly children: readonly unknown[];
+	/** Pi 1.6.0-1.10.x flat child line parts. */
+	readonly parts?: Array<readonly string[]>;
+	/** Pi 1.6.0-1.10.x joined lines. */
+	readonly lines?: readonly string[];
+	/** Pi >= 1.11.0 structured child entries (`ChildLines`). */
+	readonly entries?: Array<{ kind: "lines"; lines: readonly string[] } | { kind: "nested"; childLines: ContainerChildLines }>;
+	/** Pi >= 1.11.0 total line count (`ChildLines`). */
+	readonly height?: number;
+	joinLines?(): readonly string[];
+	anchorAt?(row: number): unknown;
+	rowOf?(anchor: unknown): number | undefined;
+}
+
+type ChildLinesCtor = new (
+	width: number,
+	children: readonly unknown[],
+	entries: Array<{ kind: "lines"; lines: readonly string[] }>,
+) => ContainerChildLines;
+
+// Per-Container-prototype lookup for Pi >= 1.11.0's internal `ChildLines` class (not exported
+// from `@earendil-works/pi-tui`, so we obtain it once via `Container.prototype[Symbol("renderChildLines")]`).
+const childLinesCtorByProto = new WeakMap<object, ChildLinesCtor | null>();
+
+function resolveChildLinesCtor(container: ChatContainerLike): ChildLinesCtor | null {
+	const proto = Object.getPrototypeOf(container) as object | null;
+	if (!proto || proto === Object.prototype) return null;
+	if (childLinesCtorByProto.has(proto)) return childLinesCtorByProto.get(proto) ?? null;
+
+	const existing = container.childLines as { entries?: unknown; constructor?: unknown } | undefined;
+	if (
+		existing &&
+		Array.isArray(existing.entries) &&
+		typeof existing.constructor === "function" &&
+		existing.constructor !== Object
+	) {
+		const ctor = existing.constructor as ChildLinesCtor;
+		childLinesCtorByProto.set(proto, ctor);
+		return ctor;
+	}
+
+	let cur: object | null = proto;
+	while (cur && cur !== Object.prototype) {
+		for (const sym of Object.getOwnPropertySymbols(cur)) {
+			if (sym.description !== "renderChildLines") continue;
+			const desc = Object.getOwnPropertyDescriptor(cur, sym);
+			if (typeof desc?.value !== "function") continue;
+			const sample = (desc.value as (width: number) => unknown).call(
+				{ children: [], childLines: undefined },
+				0,
+			) as { entries?: unknown; constructor?: unknown } | undefined;
+			if (
+				sample &&
+				Array.isArray(sample.entries) &&
+				typeof sample.constructor === "function" &&
+				sample.constructor !== Object
+			) {
+				const ctor = sample.constructor as ChildLinesCtor;
+				childLinesCtorByProto.set(proto, ctor);
+				return ctor;
+			}
+		}
+		cur = Object.getPrototypeOf(cur) as object | null;
+	}
+
+	childLinesCtorByProto.set(proto, null);
+	return null;
+}
+
+function buildChildLines(
+	container: ChatContainerLike,
+	width: number,
+	children: unknown[],
+	parts: Array<readonly string[]>,
+	lines: readonly string[],
+): ContainerChildLines {
+	const Ctor = resolveChildLinesCtor(container);
+	if (Ctor) {
+		const entries: Array<{ kind: "lines"; lines: readonly string[] }> = new Array(parts.length);
+		for (let i = 0; i < parts.length; i++) {
+			entries[i] = { kind: "lines", lines: parts[i]! };
+		}
+		return new Ctor(width, children, entries);
+	}
+	return { width, children, parts, lines };
+}
+
 export interface ChatContainerLike {
 	children: unknown[];
 	/** Pi < 1.6.0 mouse layout cache. */
 	mouseLayout?: { width: number; children: Array<{ component: unknown; height: number }> };
-	/** Pi >= 1.6.0 child line + mouse layout cache (`renderChildLines`). */
-	childLines?: { width: number; children: unknown[]; parts: Array<readonly string[]>; lines: readonly string[] };
+	/** Pi 1.6.0-1.10.x (`parts`/`lines`) or Pi >= 1.11.0 (`ChildLines` with `entries`/`height`) layout cache. */
+	childLines?: ContainerChildLines;
 	render(width: number): readonly string[];
 	invalidate?: () => void;
 	addChild?: (component: unknown) => void;
@@ -377,7 +468,7 @@ function renderProjectedDirect(container: ChatContainerLike, children: readonly 
 		for (let j = 0; j < childLines.length; j++) lines.push(childLines[j]!);
 	}
 	container.mouseLayout = { width, children: mouseChildren };
-	container.childLines = { width, children: snapshot, parts, lines };
+	container.childLines = buildChildLines(container, width, snapshot, parts, lines);
 	return lines;
 }
 
@@ -431,7 +522,7 @@ function renderCachedChatContainer(
 		if (allClean) {
 			state.stats.containerHits += 1;
 			container.mouseLayout = { width, children: cached.mouseChildren };
-			container.childLines = { width, children: cached.children, parts: cached.parts, lines: cached.lines };
+			container.childLines = cached.childLines;
 			return cached.lines;
 		}
 	}
@@ -574,7 +665,7 @@ function renderCachedChatContainer(
 		if (tailMatchesPrev && !allTailSettled) {
 			state.stats.containerHits += 1;
 			container.mouseLayout = { width, children: prevDyn.mouseChildren };
-			container.childLines = { width, children: prevDyn.children, parts: prevDyn.parts, lines: prevDyn.lines };
+			container.childLines = prevDyn.childLines;
 			return prevDyn.lines;
 		}
 
@@ -606,8 +697,9 @@ function renderCachedChatContainer(
 			}
 		}
 
+		const childLines = buildChildLines(container, width, snapshot, parts, lines);
 		container.mouseLayout = { width, children: mouseChildren };
-		container.childLines = { width, children: snapshot, parts, lines };
+		container.childLines = childLines;
 		if (allTailSettled) {
 			state.dynamicFrameCache.delete(container);
 			putWidthEntry(
@@ -624,6 +716,7 @@ function renderCachedChatContainer(
 					parts,
 					lines,
 					mouseChildren,
+					childLines,
 				},
 				(entry) => entry.epoch === state.epoch && entry.version === containerVer,
 			);
@@ -646,6 +739,7 @@ function renderCachedChatContainer(
 				parts,
 				lines,
 				mouseChildren,
+				childLines,
 			});
 		}
 		return lines;
@@ -686,8 +780,9 @@ function renderCachedChatContainer(
 		}
 	}
 
+	const childLines = buildChildLines(container, width, snapshot, parts, lines);
 	container.mouseLayout = { width, children: mouseChildren };
-	container.childLines = { width, children: snapshot, parts, lines };
+	container.childLines = childLines;
 	if (allChildrenCacheable) {
 		state.dynamicFrameCache.delete(container);
 		putWidthEntry(
@@ -704,6 +799,7 @@ function renderCachedChatContainer(
 				parts,
 				lines,
 				mouseChildren,
+				childLines,
 			},
 			(entry) => entry.epoch === state.epoch && entry.version === containerVer,
 		);
@@ -726,6 +822,7 @@ function renderCachedChatContainer(
 				parts,
 				lines,
 				mouseChildren,
+				childLines,
 			});
 		} else {
 			state.dynamicFrameCache.delete(container);
@@ -765,8 +862,11 @@ export function attachChatContainer(container: unknown): void {
 	if (typeof obj.handleMouse === "function") {
 		wrapInstanceMethod(obj, "handleMouse", (callNext) => function (this: any, ...args: unknown[]) {
 			const ev = args[0] as { width?: number } | undefined;
-			if (ev && typeof ev.width === "number" && this.childLines?.width !== ev.width && typeof this.render === "function") {
-				this.render(ev.width);
+			if (ev && typeof ev.width === "number" && typeof this.render === "function") {
+				const needsEntries = resolveChildLinesCtor(this) !== null;
+				if (this.childLines?.width !== ev.width || (needsEntries && !Array.isArray(this.childLines?.entries))) {
+					this.render(ev.width);
+				}
 			}
 			const res = callNext(this, args);
 			if (res !== undefined) bumpVersion(this);

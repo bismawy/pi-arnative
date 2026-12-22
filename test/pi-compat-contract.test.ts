@@ -178,7 +178,7 @@ test("render-cache handles frozen child arrays and keeps Pi 1.6.0 childLines syn
 	assert.deepEqual(first, ["frozen@80"]);
 	assert.equal(container.childLines?.width, 80);
 	assert.equal(container.childLines?.children.length, 1);
-	assert.equal(container.childLines?.parts.length, 1);
+	assert.equal(container.childLines?.parts?.length, 1);
 	assert.equal(container.childLines?.lines, first);
 
 	const second = container.render(80);
@@ -254,17 +254,89 @@ test("installed Pi runtime exposes every patched prototype method and Container.
 	// Live Pi Container.handleMouse must reuse childLines populated by attachChatContainer.
 	clearRenderCache();
 	const container = new tui.Container();
-	let childRenders = 0;
-	const child = new tui.Text("live", 0, 0);
-	const origRender = child.render.bind(child);
-	child.render = (w: number) => {
-		childRenders += 1;
-		return origRender(w);
+	let firstRenders = 0;
+	let secondRenders = 0;
+	let receivedMouse: { y: number; height: number } | undefined;
+	// Use the statically imported Text so render-cache treats both children as cacheable
+	// even when this test loads a second pi-tui instance from ~/.pi/agent/install.
+	const firstChild = new Text("alpha\nbeta", 0, 0);
+	const origFirstRender = firstChild.render.bind(firstChild);
+	firstChild.render = (w: number) => {
+		firstRenders += 1;
+		return origFirstRender(w);
 	};
-	container.addChild(child);
+	const secondChild = Object.assign(new Text("gamma", 0, 0), {
+		handleMouse(ev: { y: number; height: number }) {
+			receivedMouse = { y: ev.y, height: ev.height };
+			return { handled: true };
+		},
+	});
+	const origSecondRender = secondChild.render.bind(secondChild);
+	secondChild.render = (w: number) => {
+		secondRenders += 1;
+		return origSecondRender(w);
+	};
+	container.addChild(firstChild);
+	container.addChild(secondChild);
 	attachChatContainer(container);
 	container.render(80);
-	assert.equal(childRenders, 1);
-	container.handleMouse({ type: "move", button: "none", x: 0, y: 0, width: 80, height: 1 });
-	assert.equal(childRenders, 1, `Pi ${version} Container.handleMouse must not cold-rerender after attachChatContainer`);
+	assert.equal(firstRenders, 1);
+	assert.equal(secondRenders, 1);
+	const firstLayout = container.childLines;
+
+	// Container cache hit preserves childLines identity before any mutating mouse event.
+	container.render(80);
+	assert.equal(firstRenders, 1, `Pi ${version} cache hit skips first child render`);
+	assert.equal(secondRenders, 1, `Pi ${version} cache hit skips second child render`);
+	assert.equal(container.childLines, firstLayout, `Pi ${version} cache hit preserves childLines reference`);
+
+	const dispatched = container.handleMouse({
+		type: "click",
+		button: "left",
+		x: 0,
+		y: 2,
+		screenX: 0,
+		screenY: 2,
+		width: 80,
+		height: 3,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	});
+	assert.equal(dispatched?.handled, true, `Pi ${version} Container.handleMouse must dispatch to clicked child`);
+	assert.deepEqual(receivedMouse, { y: 0, height: 1 }, `Pi ${version} Container.handleMouse must compute child y-offset`);
+	assert.equal(firstRenders, 1, `Pi ${version} Container.handleMouse must not cold-rerender first child`);
+	assert.equal(secondRenders, 1, `Pi ${version} Container.handleMouse must not cold-rerender second child`);
+
+	// Pi 1.11.0+ ChildLines exposes entries, height, and scroll-anchor methods.
+	if (Array.isArray(firstLayout?.entries)) {
+		assert.equal(firstLayout.entries.length, 2);
+		assert.equal(firstLayout.height, 3);
+		assert.equal(typeof firstLayout.anchorAt, "function");
+		assert.equal(typeof firstLayout.rowOf, "function");
+		const anchor = firstLayout.anchorAt(2);
+		assert.ok(anchor, `Pi ${version} ChildLines.anchorAt resolves child row`);
+		container.render(40);
+		assert.equal(container.childLines.rowOf(anchor), 2, `Pi ${version} ChildLines.rowOf resolves anchor after resize`);
+
+		// Stale legacy childLines object left over from pre-/reload code must self-heal on mouse event.
+		container.childLines = { width: 40, children: [firstChild, secondChild], parts: [["alpha", "beta"], ["gamma"]], lines: ["alpha", "beta", "gamma"] };
+		receivedMouse = undefined;
+		const repaired = container.handleMouse({
+			type: "click",
+			button: "left",
+			x: 0,
+			y: 2,
+			screenX: 0,
+			screenY: 2,
+			width: 40,
+			height: 3,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.equal(repaired?.handled, true);
+		assert.deepEqual(receivedMouse, { y: 0, height: 1 });
+		assert.ok(Array.isArray(container.childLines?.entries), `Pi ${version} stale legacy childLines repaired on handleMouse`);
+	}
 });
