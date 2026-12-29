@@ -8,7 +8,7 @@
  */
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { buildPlanInterviewContext, formatPlanPrompt, inspectPlanWorkspace } from "../plan.ts";
-import { runQuestionInterview } from "./ask-user.ts";
+import { deliverInterviewPrompt, runQuestionInterview } from "./ask-user.ts";
 
 export async function runPlanCommand(
 	pi: Pick<ExtensionAPI, "sendUserMessage">,
@@ -25,7 +25,7 @@ export async function runPlanCommand(
 	});
 	if (!outcome) return;
 
-	pi.sendUserMessage(formatPlanPrompt(outcome.topic, outcome.result, workspace));
+	await deliverInterviewPrompt(pi, ctx, formatPlanPrompt(outcome.topic, outcome.result, workspace), "Plan");
 }
 
 export default function registerPlan(pi: ExtensionAPI): void {

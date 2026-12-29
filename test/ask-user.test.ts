@@ -24,7 +24,18 @@ import {
 	type QuestionData,
 	type QuestionnaireResult,
 } from "../lib/ask-user.ts";
-import registerAskUser, { AskUserDialog, formatInterviewPrompt, reconcileAskTool, resolveQuestions, runAskCommand } from "../lib/features/ask-user.ts";
+import registerAskUser, {
+	AUTHOR_TIMEOUT_MS,
+	AskUserDialog,
+	DELEGATION_TIMEOUT_MS,
+	REMOTE_WAIT_WARN_MS,
+	deliverInterviewPrompt,
+	formatInterviewPrompt,
+	openAskQuestionsDialog,
+	reconcileAskTool,
+	resolveQuestions,
+	runAskCommand,
+} from "../lib/features/ask-user.ts";
 import { resetPresetCache } from "../lib/preset-store.ts";
 import { stripAnsi } from "../lib/ansi.ts";
 
@@ -90,13 +101,28 @@ test("config persistence: ask model, mode, and thinking default and round-trip",
 	});
 });
 
-test("prepareAskArguments parses double-encoded JSON arrays and validateQuestions enforces guards", () => {
+test("prepareAskArguments parses double-encoded JSON arrays, caps over-length header/label, and validateQuestions enforces guards", () => {
 	const prepared = prepareAskArguments({
-		questions: JSON.stringify([sampleQuestion]),
+		questions: JSON.stringify([
+			{
+				...sampleQuestion,
+				header: "  Header That Exceeds 16 Chars  ",
+				options: [
+					{
+						label: "A very long option label that definitely exceeds sixty characters in total length",
+						description: "Long label gets capped before TypeBox schema checks.",
+					},
+					{ label: "JSON file", description: "Compact." },
+				],
+			},
+		]),
 		ambiguities: JSON.stringify(["Storage engine"]),
 	}) as { questions: QuestionData[]; ambiguities: string[] };
 	assert.equal(Array.isArray(prepared.questions), true);
 	assert.equal(prepared.ambiguities[0], "Storage engine");
+	assert.ok(prepared.questions[0]!.header.length <= 16);
+	assert.ok(prepared.questions[0]!.options[0]!.label.length <= 60);
+	assert.equal(validateQuestions(normalizeQuestions(prepared.questions)).ok, true);
 
 	assert.equal(validateQuestions(normalizeQuestions([sampleQuestion])).ok, true);
 
@@ -321,7 +347,7 @@ test("AskUserDialog supports single-select, multi-select, custom input, preview,
 	assert.ok(env.content[0].text.includes('"Which features should we enable?"="Caching, Metrics"'));
 });
 
-test("AskUserDialog supports custom text entry and Esc cancel", () => {
+test("AskUserDialog supports custom text entry, focus sync, double-Esc guard, Ctrl+C, and raw LF confirm", () => {
 	let customRes: QuestionnaireResult | undefined;
 	const dialog = new AskUserDialog(mockTheme, [sampleQuestion], {
 		onDone: (r) => {
@@ -329,27 +355,213 @@ test("AskUserDialog supports custom text entry and Esc cancel", () => {
 		},
 		requestRender: () => {},
 	});
+	dialog.focused = true;
 	// Move down twice to land on "Type something."
 	dialog.handleInput("\x1b[B");
 	dialog.handleInput("\x1b[B");
-	dialog.handleInput("\r"); // enter custom editor
+	dialog.handleInput("\n"); // raw LF confirms even under Kitty protocol
+	dialog.render(90);
+	assert.equal((dialog as unknown as { customInput: { focused: boolean } }).customInput.focused, true);
 	for (const ch of "DuckDB") dialog.handleInput(ch);
-	dialog.handleInput("\r"); // submit custom answer
+	dialog.handleInput("\n"); // submit custom answer via raw LF
+	// Duplicate Enter after completion must not fire onDone again
+	let doneCalls = 0;
+	const dupDialog = new AskUserDialog(mockTheme, [sampleQuestion], {
+		onDone: () => {
+			doneCalls++;
+		},
+		requestRender: () => {},
+	});
+	dupDialog.handleInput("\r");
+	dupDialog.handleInput("\r");
+	assert.equal(doneCalls, 1);
+
 	assert.ok(customRes);
 	assert.equal(customRes.cancelled, false);
 	assert.equal(customRes.answers[0]!.kind, "custom");
 	assert.equal(customRes.answers[0]!.answer, "DuckDB");
 
+	// Single Esc arms cancel confirmation (guards against stray split ConPTY \x1b); another key disarms; 2nd Esc cancels.
+	let nowMs = 10_000;
 	let cancelledRes: QuestionnaireResult | undefined;
 	const cancelDialog = new AskUserDialog(mockTheme, [sampleQuestion], {
+		now: () => nowMs,
+		cancelConfirmWindowMs: 1_500,
 		onDone: (r) => {
 			cancelledRes = r;
 		},
 		requestRender: () => {},
 	});
 	cancelDialog.handleInput("\x1b");
+	assert.equal(cancelledRes, undefined);
+	assert.ok(cancelDialog.render(100).map(stripAnsi).some((l) => l.includes("Press Esc again to cancel")));
+	// Non-Esc key clears cancel arm instead of closing
+	cancelDialog.handleInput("\x1b[B");
+	assert.equal(cancelledRes, undefined);
+	// Two Esc presses within window cancel cleanly
+	cancelDialog.handleInput("\x1b");
+	nowMs += 300;
+	cancelDialog.handleInput("\x1b");
 	assert.ok(cancelledRes);
 	assert.equal(cancelledRes.cancelled, true);
+
+	// Ctrl+C cancels immediately
+	let ctrlCRes: QuestionnaireResult | undefined;
+	const ctrlCDialog = new AskUserDialog(mockTheme, [sampleQuestion], {
+		onDone: (r) => {
+			ctrlCRes = r;
+		},
+		requestRender: () => {},
+	});
+	ctrlCDialog.handleInput("\x03");
+	assert.ok(ctrlCRes);
+	assert.equal(ctrlCRes.cancelled, true);
+});
+
+test("AskUserDialog shows elapsed wait warning on remote models after REMOTE_WAIT_WARN_MS", () => {
+	let nowMs = 1_000;
+	const dialog = new AskUserDialog(mockTheme, [sampleQuestion], {
+		now: () => nowMs,
+		warnLongWait: true,
+		onDone: () => {},
+		requestRender: () => {},
+	});
+	try {
+		assert.equal(dialog.render(100).map(stripAnsi).some((l) => l.includes("remote timeout risk")), false);
+		nowMs += REMOTE_WAIT_WARN_MS + 1_000;
+		const warned = dialog.render(110).map(stripAnsi);
+		assert.ok(warned.some((l) => l.includes("3m waiting (remote timeout risk)")));
+	} finally {
+		dialog.dispose();
+	}
+});
+
+test("openAskQuestionsDialog passes blocked status, closes on AbortSignal, and does not mis-fallback on undefined", async () => {
+	let capturedOpts: unknown;
+	const ac = new AbortController();
+	const abortedPromise = openAskQuestionsDialog(
+		{
+			mode: "tui",
+			ui: {
+				custom: (
+					factory: (tui: unknown, theme: unknown, kb: unknown, done: (r: QuestionnaireResult) => void) => { dispose?: () => void },
+					options?: unknown,
+				) => {
+					capturedOpts = options;
+					return new Promise<QuestionnaireResult>((resolve) => {
+						factory({ requestRender: () => {} }, mockTheme, {}, resolve);
+					});
+				},
+				select: async () => {
+					throw new Error("should not call select");
+				},
+			},
+		} as never,
+		[sampleQuestion],
+		{ signal: ac.signal },
+	);
+	ac.abort();
+	const abortedRes = await abortedPromise;
+	assert.deepEqual(capturedOpts, { blocked: { kind: "question", message: "Storage" } });
+	assert.ok(abortedRes);
+	assert.equal(abortedRes.cancelled, true);
+	assert.equal(abortedRes.error, "aborted");
+
+	// When ctx.ui.custom exists and resolves undefined (host unable to render), return undefined instead of falling into RPC select.
+	let selectCalled = false;
+	const undefRes = await openAskQuestionsDialog(
+		{
+			mode: "tui",
+			ui: {
+				custom: async () => undefined,
+				select: async () => {
+					selectCalled = true;
+					return undefined;
+				},
+			},
+		} as never,
+		[sampleQuestion],
+	);
+	assert.equal(undefRes, undefined);
+	assert.equal(selectCalled, false);
+});
+
+test("resolveQuestions handles aborted stopReason and uses longer AUTHOR_TIMEOUT_MS than DELEGATION_TIMEOUT_MS", async () => {
+	assert.ok(AUTHOR_TIMEOUT_MS > DELEGATION_TIMEOUT_MS);
+	const abortedCtx = {
+		model: { provider: "deepseek", id: "deepseek-v4.1-flash" },
+		ui: { setWidget: () => {} },
+		sessionManager: { buildContextEntries: () => [] },
+		modelRegistry: {
+			find: () => ({ provider: "google", id: "gemini-4-neon" }),
+			streamSimple: () => ({
+				result: async () => ({
+					content: [],
+					stopReason: "aborted",
+					errorMessage: "request aborted by upstream",
+				}),
+			}),
+		},
+	} as never;
+
+	const authorFail = await resolveQuestions(
+		{ goal: "Clarify caching", ambiguities: ["TTL"] },
+		abortedCtx,
+		undefined,
+		{ mode: "Hybrid", modelSpec: "google/gemini-4-neon" },
+	);
+	assert.ok("error" in authorFail);
+	assert.equal(authorFail.error, "delegation_failed");
+	assert.ok(authorFail.message.includes("request aborted by upstream"));
+});
+
+test("deliverInterviewPrompt queues followUp when busy and restores text to editor if send fails", async () => {
+	const sentCalls: Array<{ content: string; options: unknown }> = [];
+	const notices: string[] = [];
+	const ok = await deliverInterviewPrompt(
+		{
+			sendUserMessage: (content: string, options?: unknown) => {
+				sentCalls.push({ content, options });
+			},
+		} as never,
+		{
+			isIdle: () => false,
+			ui: {
+				notify: (msg: string) => notices.push(msg),
+				setEditorText: () => {},
+			},
+		} as never,
+		"Clarified prompt",
+		"Ask",
+	);
+	assert.equal(ok, true);
+	assert.equal(sentCalls.length, 1);
+	assert.deepEqual(sentCalls[0]!.options, { deliverAs: "followUp" });
+	assert.ok(notices.some((n) => n.includes("queued as follow-up")));
+
+	let restored = "";
+	const warnNotices: string[] = [];
+	const failed = await deliverInterviewPrompt(
+		{
+			sendUserMessage: () => {
+				throw new Error("compaction in progress");
+			},
+		} as never,
+		{
+			isIdle: () => true,
+			ui: {
+				notify: (msg: string) => warnNotices.push(msg),
+				setEditorText: (text: string) => {
+					restored = text;
+				},
+			},
+		} as never,
+		"Clarified prompt",
+		"Ask",
+	);
+	assert.equal(failed, false);
+	assert.equal(restored, "Clarified prompt");
+	assert.ok(warnNotices.some((n) => n.includes("Restored into editor")));
 });
 
 test("registerAskUser executes end-to-end through RPC fallback and non-interactive guard", async () => {

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Hardened `/ask`, `/plan`, and `ask_user_question` dialogs against accidental dismissal and lost submissions.**
+  - Guarded `AskUserDialog` cancellation behind double-`Esc` within 1.5s (while keeping `Ctrl+C` immediate) so split Windows ConPTY escape bytes no longer cancel open questions, synced `customInput.focused`, accepted raw `\n` confirm under Kitty keyboard protocol, and made `finish()` idempotent (`lib/features/ask-user.ts`, `test/ask-user.test.ts`).
+  - Wired `AbortSignal` and `blocked` dialog metadata into `openAskQuestionsDialog`, removed the unintended RPC fallback when `ctx.ui.custom` resolves `undefined`, and added an elapsed-wait warning after 3 minutes on `remote/*` models (`lib/features/ask-user.ts`, `test/ask-user.test.ts`).
+  - Increased authoring timeout for `/ask` and `/plan` to 60s (`AUTHOR_TIMEOUT_MS`), handled `stopReason === "aborted"` cleanly in `resolveQuestions`, and delivered `/ask` and `/plan` answers with `{ deliverAs: "followUp" }` plus editor text recovery if submission fails (`lib/features/ask-user.ts`, `lib/features/plan.ts`, `test/ask-user.test.ts`).
+  - Trimmed and capped over-length `header` (16 chars) and `option.label` (60 chars) inside `prepareAskArguments` so minor LLM length slips no longer fail schema validation before the dialog opens (`lib/ask-user.ts`, `test/ask-user.test.ts`).
+
 ## [0.20.4] - 2026-12-22
 
 ### Fixed
