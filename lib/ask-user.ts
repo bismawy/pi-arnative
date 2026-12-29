@@ -214,7 +214,9 @@ const normalizeText = (value: string): string => value.replace(/\r\n/g, "\n").re
 const truncate = (value: string, max: number): string =>
 	value.length <= max ? value : `${value.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
 
-/** Undo double-encoded JSON strings some smaller models emit for nested arrays/objects. */
+/** Undo double-encoded JSON strings some smaller models emit for nested arrays/objects,
+ *  and trim/cap `header` and `option.label` lengths before TypeBox schema validation so
+ *  minor LLM length slips never drop the dialog before `execute()` runs. */
 export function prepareAskArguments(raw: unknown): unknown {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
 	const obj = { ...(raw as Record<string, unknown>) };
@@ -227,6 +229,26 @@ export function prepareAskArguments(raw: unknown): unknown {
 				// Leave untouched for schema validation to report cleanly.
 			}
 		}
+	}
+	if (Array.isArray(obj.questions)) {
+		obj.questions = obj.questions.map((entry) => {
+			if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+			const rec = { ...(entry as Record<string, unknown>) };
+			if (typeof rec.header === "string") {
+				rec.header = truncate(normalizeText(rec.header), MAX_HEADER_LENGTH);
+			}
+			if (Array.isArray(rec.options)) {
+				rec.options = rec.options.map((opt) => {
+					if (!opt || typeof opt !== "object" || Array.isArray(opt)) return opt;
+					const o = { ...(opt as Record<string, unknown>) };
+					if (typeof o.label === "string") {
+						o.label = truncate(normalizeText(o.label), MAX_LABEL_LENGTH);
+					}
+					return o;
+				});
+			}
+			return rec;
+		});
 	}
 	return obj;
 }

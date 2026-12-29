@@ -49,11 +49,32 @@ import { softOf, softSecondaryOf, thinkingColorOf } from "../ansi.ts";
 import { boxRow, paintKeycapLegend, renderBoxLines, screenTitle, type BoxTheme } from "../box.ts";
 import { INPUT_LEGEND, InputPicker } from "../list-picker.ts";
 
-/** Hard timeout so a slow custom model never wedges an interactive turn. */
+/** Hard timeout for refining drafted questions (falls back to draft on timeout). */
 export const DELEGATION_TIMEOUT_MS = 25_000;
+/** Longer timeout for authoring questions from scratch (/ask, /plan, Hybrid author) where no draft exists. */
+export const AUTHOR_TIMEOUT_MS = 60_000;
+/** Double-Esc window so a stray split ConPTY `\x1b` byte never silently cancels the dialog. */
+export const CANCEL_CONFIRM_WINDOW_MS = 1_500;
+/** Elapsed threshold where waiting on a remote-bridged tool call risks an upstream timeout. */
+export const REMOTE_WAIT_WARN_MS = 180_000;
+const WAIT_TICK_MS = 15_000;
 const DELEGATE_WIDGET_KEY = "arnative-ask-delegate";
 const BEL = "\x07";
 const SIDE_BY_SIDE_MIN_WIDTH = 92;
+
+function isRemoteModel(model: { provider?: string; id?: string } | undefined): boolean {
+	const id = model?.id ?? "";
+	return id.startsWith("remote/") || id.startsWith("remote-magpie/");
+}
+
+function isConfirmKey(data: string): boolean {
+	return matchesKey(data, "enter") || matchesKey(data, "return") || data === "\n";
+}
+
+function formatWaitElapsed(ms: number): string {
+	const totalMinutes = Math.floor(ms / 60_000);
+	return `${Math.max(1, totalMinutes)}m`;
+}
 
 export interface DelegationOutcome {
 	questions: QuestionData[];
@@ -170,14 +191,18 @@ export async function resolveQuestions(
 		};
 	}
 
-	const timeoutMs = opts.timeoutMs ?? DELEGATION_TIMEOUT_MS;
+	const timeoutMs = opts.timeoutMs ?? (action === "author" ? AUTHOR_TIMEOUT_MS : DELEGATION_TIMEOUT_MS);
 	const controller = new AbortController();
+	let timedOut = false;
 	const onOuterAbort = () => controller.abort(signal?.reason);
 	if (signal) {
 		if (signal.aborted) controller.abort(signal.reason);
 		else signal.addEventListener("abort", onOuterAbort, { once: true });
 	}
-	const timer = setTimeout(() => controller.abort(new Error("timeout")), timeoutMs);
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort(new Error(`timed out after ${Math.round(timeoutMs / 1000)}s`));
+	}, timeoutMs);
 	timer.unref?.();
 
 	const widgetLabel = action === "refine"
@@ -216,6 +241,13 @@ export async function resolveQuestions(
 		if (finalMessage?.stopReason === "error") {
 			throw new Error(finalMessage.errorMessage || "delegated model returned error");
 		}
+		if (finalMessage?.stopReason === "aborted" || controller.signal.aborted) {
+			throw new Error(
+				timedOut
+					? `timed out after ${Math.round(timeoutMs / 1000)}s`
+					: finalMessage?.errorMessage || "aborted",
+			);
+		}
 
 		const parsed = parseDelegatedResponse(extractAssistantText(finalMessage));
 		if (parsed) {
@@ -244,7 +276,11 @@ export async function resolveQuestions(
 			message: `Error: Question model "${modelSpec}" did not return valid structured questions. Call ask_user_question again with explicit \`questions\`.`,
 		};
 	} catch (err) {
-		const reason = err instanceof Error ? err.message : String(err);
+		const reason = timedOut
+			? `timed out after ${Math.round(timeoutMs / 1000)}s`
+			: err instanceof Error
+				? err.message
+				: String(err);
 		if (draft) {
 			const valid = validateQuestions(draft);
 			if (!valid.ok) return valid;
@@ -289,12 +325,20 @@ export class AskUserDialog implements Component, Focusable {
 	private readonly onDone: (result: QuestionnaireResult) => void;
 	private readonly requestRender: () => void;
 	private readonly edge: (s: string) => string;
+	private readonly now: () => number;
+	private readonly openedAt: number;
+	private readonly warnLongWait: boolean;
+	private readonly cancelConfirmWindowMs: number;
 
 	private tabIndex = 0;
 	private readonly drafts: TabDraft[];
 	private editingCustom = false;
 	private readonly customInput: Input;
 	private submitCursor = 0; // 0 = Submit answers, 1 = Cancel
+	private finished = false;
+	private pendingCancelUntil = 0;
+	private cancelConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+	private waitTimer: ReturnType<typeof setInterval> | null = null;
 
 	constructor(
 		theme: Theme,
@@ -302,6 +346,9 @@ export class AskUserDialog implements Component, Focusable {
 		opts: {
 			delegatedLabel?: string;
 			thinkingLevel?: string;
+			warnLongWait?: boolean;
+			cancelConfirmWindowMs?: number;
+			now?: () => number;
 			onDone: (result: QuestionnaireResult) => void;
 			requestRender: () => void;
 		},
@@ -312,6 +359,10 @@ export class AskUserDialog implements Component, Focusable {
 		this.onDone = opts.onDone;
 		this.requestRender = opts.requestRender;
 		this.edge = thinkingColorOf(theme, opts.thinkingLevel);
+		this.now = opts.now ?? Date.now;
+		this.openedAt = this.now();
+		this.warnLongWait = Boolean(opts.warnLongWait);
+		this.cancelConfirmWindowMs = opts.cancelConfirmWindowMs ?? CANCEL_CONFIRM_WINDOW_MS;
 		this.drafts = questions.map(() => ({
 			cursor: 0,
 			checked: new Set<number>(),
@@ -323,6 +374,24 @@ export class AskUserDialog implements Component, Focusable {
 			placeholder: "Type your answer...",
 			placeholderStyle: (t: string) => theme.fg("muted", t),
 		});
+		if (this.warnLongWait) {
+			this.waitTimer = setInterval(() => {
+				if (!this.finished) this.requestRender();
+			}, WAIT_TICK_MS);
+			this.waitTimer.unref?.();
+		}
+	}
+
+	dispose(): void {
+		if (this.cancelConfirmTimer) {
+			clearTimeout(this.cancelConfirmTimer);
+			this.cancelConfirmTimer = null;
+		}
+		if (this.waitTimer) {
+			clearInterval(this.waitTimer);
+			this.waitTimer = null;
+		}
+		this.pendingCancelUntil = 0;
 	}
 
 	invalidate(): void {
@@ -395,10 +464,39 @@ export class AskUserDialog implements Component, Focusable {
 		return answers;
 	}
 
-	private finish(cancelled: boolean): void {
+	private clearCancelArm(): void {
+		if (this.cancelConfirmTimer) {
+			clearTimeout(this.cancelConfirmTimer);
+			this.cancelConfirmTimer = null;
+		}
+		this.pendingCancelUntil = 0;
+	}
+
+	private armOrConfirmCancel(): void {
+		const ts = this.now();
+		if (this.cancelConfirmWindowMs <= 0 || this.pendingCancelUntil > ts) {
+			this.finish(true);
+			return;
+		}
+		this.clearCancelArm();
+		this.pendingCancelUntil = ts + this.cancelConfirmWindowMs;
+		this.cancelConfirmTimer = setTimeout(() => {
+			this.cancelConfirmTimer = null;
+			this.pendingCancelUntil = 0;
+			if (!this.finished) this.requestRender();
+		}, this.cancelConfirmWindowMs);
+		this.cancelConfirmTimer.unref?.();
+		this.requestRender();
+	}
+
+	private finish(cancelled: boolean, error?: string): void {
+		if (this.finished) return;
+		this.finished = true;
+		this.dispose();
 		this.onDone({
 			answers: this.buildAnswers(),
 			cancelled,
+			...(error ? { error } : {}),
 		});
 	}
 
@@ -427,13 +525,21 @@ export class AskUserDialog implements Component, Focusable {
 	}
 
 	handleInput(data: string): void {
+		if (this.finished) return;
+
+		if (data === "\x03" || matchesKey(data, "ctrl+c")) {
+			this.finish(true);
+			return;
+		}
+
 		if (this.editingCustom) {
+			this.clearCancelArm();
 			if (matchesKey(data, "escape")) {
 				this.editingCustom = false;
 				this.requestRender();
 				return;
 			}
-			if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+			if (isConfirmKey(data)) {
 				this.commitCustomEditor(!this.currentQuestion().multiSelect);
 				return;
 			}
@@ -442,11 +548,14 @@ export class AskUserDialog implements Component, Focusable {
 			return;
 		}
 
-		// Cancel everywhere on Esc
+		// Guard cancel behind 2x Esc so a stray ConPTY split \x1b byte never wipes the dialog.
 		if (matchesKey(data, "escape")) {
-			this.finish(true);
+			this.armOrConfirmCancel();
 			return;
 		}
+
+		const hadCancelArm = this.pendingCancelUntil > 0;
+		if (hadCancelArm) this.clearCancelArm();
 
 		// Tab / Shift+Tab switches questions when multi-question
 		if (this.isMultiQuestion && matchesKey(data, "tab")) {
@@ -471,10 +580,11 @@ export class AskUserDialog implements Component, Focusable {
 				this.requestRender();
 				return;
 			}
-			if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+			if (isConfirmKey(data)) {
 				this.finish(this.submitCursor === 1);
 				return;
 			}
+			if (hadCancelArm) this.requestRender();
 			return;
 		}
 
@@ -536,7 +646,7 @@ export class AskUserDialog implements Component, Focusable {
 			return;
 		}
 
-		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+		if (isConfirmKey(data)) {
 			if (draft.cursor === customRowIdx) {
 				this.openCustomEditor();
 				return;
@@ -562,7 +672,10 @@ export class AskUserDialog implements Component, Focusable {
 			}
 			this.tabIndex = Math.min(this.submitTabIndex, this.tabIndex + 1);
 			this.requestRender();
+			return;
 		}
+
+		if (hadCancelArm) this.requestRender();
 	}
 
 	private renderTabs(innerWidth: number): string {
@@ -630,8 +743,11 @@ export class AskUserDialog implements Component, Focusable {
 		lines.push(`${pointer} ${fg("dim", "\uf01f ")} ${customBox}${customTag}${previewVal}`);
 
 		if (this.editingCustom) {
+			this.customInput.focused = this.focused;
 			lines.push("");
 			lines.push(...this.customInput.render(colWidth));
+		} else {
+			this.customInput.focused = false;
 		}
 
 		return lines;
@@ -749,29 +865,43 @@ export class AskUserDialog implements Component, Focusable {
 		const row = (content: string) => boxRow(content, width, border);
 
 		const title = screenTitle("Question");
-		const subtitle = this.delegatedLabel
+		const baseSubtitle = this.delegatedLabel
 			? `via ${this.delegatedLabel}`
 			: this.isMultiQuestion
 				? `${this.questions.length} questions`
 				: "Select an option or type your own";
+		const elapsedMs = Math.max(0, this.now() - this.openedAt);
+		let waitSuffix = "";
+		if (this.warnLongWait && elapsedMs >= REMOTE_WAIT_WARN_MS) {
+			waitSuffix = ` ${fg("warning", `· ${formatWaitElapsed(elapsedMs)} waiting (remote timeout risk)`)}`;
+		} else if (elapsedMs >= 60_000) {
+			waitSuffix = ` ${fg("dim", `· ${formatWaitElapsed(elapsedMs)}`)}`;
+		}
 
 		const body = this.onSubmitTab ? this.renderSubmitBody(inner) : this.renderQuestionBody(inner);
 
-		let legend: string;
-		if (this.editingCustom) {
-			legend = "[Enter] Save  [Esc] Cancel edit";
-		} else if (this.onSubmitTab) {
-			legend = "[↑↓] Move  [Tab] Questions  [Enter] Confirm  [Esc] Cancel";
-		} else if (this.currentQuestion().multiSelect) {
-			legend = this.isMultiQuestion
-				? "[↑↓] Move  [Space] Toggle  [Tab] Next  [Enter] Continue  [Esc] Cancel"
-				: "[↑↓] Move  [Space] Toggle  [Enter] Submit  [Esc] Cancel";
+		const cancelArmed = !this.editingCustom && this.pendingCancelUntil > this.now();
+		let footerLine: string;
+		if (cancelArmed) {
+			footerLine = fg("warning", "Press Esc again to cancel · any other key continues");
 		} else {
-			const optCount = this.currentQuestion().options.length;
-			const pickHint = optCount > 1 ? `[1-${optCount}] Pick` : "[1] Pick";
-			legend = this.isMultiQuestion
-				? `[↑↓] Move  ${pickHint}  [Tab] Next  [Enter] Select  [Esc] Cancel`
-				: `[↑↓] Move  ${pickHint}  [Enter] Select  [Esc] Cancel`;
+			let legend: string;
+			if (this.editingCustom) {
+				legend = "[Enter] Save  [Esc] Cancel edit";
+			} else if (this.onSubmitTab) {
+				legend = "[↑↓] Move  [Tab] Questions  [Enter] Confirm  [Esc×2] Cancel";
+			} else if (this.currentQuestion().multiSelect) {
+				legend = this.isMultiQuestion
+					? "[↑↓] Move  [Space] Toggle  [Tab] Next  [Enter] Continue  [Esc×2] Cancel"
+					: "[↑↓] Move  [Space] Toggle  [Enter] Submit  [Esc×2] Cancel";
+			} else {
+				const optCount = this.currentQuestion().options.length;
+				const pickHint = optCount > 1 ? `[1-${optCount}] Pick` : "[1] Pick";
+				legend = this.isMultiQuestion
+					? `[↑↓] Move  ${pickHint}  [Tab] Next  [Enter] Select  [Esc×2] Cancel`
+					: `[↑↓] Move  ${pickHint}  [Enter] Select  [Esc×2] Cancel`;
+			}
+			footerLine = paintKeycapLegend(legend, this.theme as unknown as BoxTheme, softSecondaryOf(this.theme));
 		}
 
 		const top = border(`╭${"─".repeat(Math.max(0, width - 2))}╮`);
@@ -779,11 +909,11 @@ export class AskUserDialog implements Component, Focusable {
 
 		return [
 			top,
-			row(`${fg("accent", bold(title))}  ${fg("dim", subtitle)}`),
+			row(`${fg("accent", bold(title))}  ${fg("dim", baseSubtitle)}${waitSuffix}`),
 			row(""),
 			...body.map(row),
 			row(""),
-			row(paintKeycapLegend(legend, this.theme as unknown as BoxTheme, softSecondaryOf(this.theme))),
+			row(footerLine),
 			bottom,
 		].map((l) => truncateToWidth(l, width, ""));
 	}
@@ -796,20 +926,29 @@ export class AskUserDialog implements Component, Focusable {
 async function runRpcFallback(
 	ctx: ExtensionContext,
 	questions: readonly QuestionData[],
+	signal?: AbortSignal,
 ): Promise<QuestionnaireResult> {
 	const answers: QuestionAnswer[] = [];
+	const dialogOpts = signal ? { signal } : undefined;
 	for (let i = 0; i < questions.length; i++) {
+		if (signal?.aborted) {
+			return { answers, cancelled: true, error: "aborted" };
+		}
 		const q = questions[i]!;
 		const labels = [...q.options.map((o) => `${o.label} — ${o.description}`), CUSTOM_ROW_LABEL];
-		const picked = await ctx.ui.select(`${q.header}: ${q.question}`, labels);
+		const picked = dialogOpts
+			? await ctx.ui.select(`${q.header}: ${q.question}`, labels, dialogOpts)
+			: await ctx.ui.select(`${q.header}: ${q.question}`, labels);
 		if (picked === undefined) {
-			return { answers, cancelled: true };
+			return { answers, cancelled: true, ...(signal?.aborted ? { error: "aborted" } : {}) };
 		}
 		const idx = labels.indexOf(picked);
 		if (idx === q.options.length || idx < 0) {
-			const typed = await ctx.ui.input(q.question, "");
+			const typed = dialogOpts
+				? await ctx.ui.input(q.question, "", dialogOpts)
+				: await ctx.ui.input(q.question, "");
 			if (typed === undefined || !typed.trim()) {
-				return { answers, cancelled: true };
+				return { answers, cancelled: true, ...(signal?.aborted ? { error: "aborted" } : {}) };
 			}
 			answers.push({
 				questionIndex: i,
@@ -836,31 +975,89 @@ async function runRpcFallback(
 export async function openAskQuestionsDialog(
 	ctx: ExtensionContext,
 	questions: readonly QuestionData[],
-	opts: { delegatedLabel?: string } = {},
+	opts: { delegatedLabel?: string; signal?: AbortSignal; warnLongWait?: boolean } = {},
 ): Promise<QuestionnaireResult | undefined> {
+	if (opts.signal?.aborted) {
+		return { answers: [], cancelled: true, error: "aborted" };
+	}
 	const mode = (ctx as { mode?: string }).mode;
 	if (mode === "rpc" && typeof ctx.ui.select === "function") {
-		return runRpcFallback(ctx, questions);
+		return runRpcFallback(ctx, questions, opts.signal);
 	}
 	if (typeof ctx.ui.custom === "function") {
-		let result = await ctx.ui.custom<QuestionnaireResult>(
-			(tui: TUI, theme: Theme, _kb, done) =>
-				new AskUserDialog(theme, questions, {
-					delegatedLabel: opts.delegatedLabel,
-					thinkingLevel: ctx.thinkingLevel,
-					onDone: done,
-					requestRender: () => tui.requestRender(),
-				}),
-		);
-		if (result === undefined && typeof ctx.ui.select === "function") {
-			result = await runRpcFallback(ctx, questions);
+		let cleanupSignal: (() => void) | undefined;
+		const firstTitle = questions[0]?.header || "Question";
+		try {
+			return await ctx.ui.custom<QuestionnaireResult>(
+				(tui: TUI, theme: Theme, _kb, done) => {
+					const dialog = new AskUserDialog(theme, questions, {
+						delegatedLabel: opts.delegatedLabel,
+						thinkingLevel: ctx.thinkingLevel,
+						warnLongWait: opts.warnLongWait,
+						onDone: (res) => {
+							cleanupSignal?.();
+							done(res);
+						},
+						requestRender: () => tui.requestRender(),
+					});
+					const onAbort = () => {
+						dialog.dispose();
+						done({ answers: [], cancelled: true, error: "aborted" });
+					};
+					if (opts.signal) {
+						if (opts.signal.aborted) {
+							queueMicrotask(onAbort);
+						} else {
+							opts.signal.addEventListener("abort", onAbort, { once: true });
+							cleanupSignal = () => {
+								opts.signal?.removeEventListener("abort", onAbort);
+								cleanupSignal = undefined;
+							};
+						}
+					}
+					const origDispose = dialog.dispose.bind(dialog);
+					dialog.dispose = () => {
+						cleanupSignal?.();
+						origDispose();
+					};
+					return dialog;
+				},
+				{ blocked: { kind: "question", message: firstTitle } },
+			);
+		} finally {
+			cleanupSignal?.();
 		}
-		return result;
 	}
 	if (typeof ctx.ui.select === "function") {
-		return runRpcFallback(ctx, questions);
+		return runRpcFallback(ctx, questions, opts.signal);
 	}
 	return undefined;
+}
+
+/** Deliver an interview prompt safely: always supply `deliverAs: "followUp"` so active
+ *  streaming never throws and drops answers, and restore to editor on unexpected failure. */
+export async function deliverInterviewPrompt(
+	pi: Pick<ExtensionAPI, "sendUserMessage">,
+	ctx: ExtensionCommandContext,
+	prompt: string,
+	label: string,
+): Promise<boolean> {
+	const isIdle = typeof ctx.isIdle === "function" ? ctx.isIdle() : true;
+	try {
+		await Promise.resolve(pi.sendUserMessage(prompt, { deliverAs: "followUp" }));
+		if (!isIdle) {
+			ctx.ui.notify?.(`[arnative] ${label} answers queued as follow-up for the active turn.`, "info");
+		}
+		return true;
+	} catch (err) {
+		const reason = err instanceof Error ? err.message : String(err);
+		ctx.ui.setEditorText?.(prompt);
+		ctx.ui.notify?.(
+			`[arnative] Could not send ${label} answers (${reason}). Restored into editor; press Enter to send.`,
+			"warning",
+		);
+		return false;
+	}
 }
 
 /** Format manual `/ask` interview answers into a concise user message for the active agent. */
@@ -912,23 +1109,25 @@ export async function runQuestionInterview(
 		const entered = ctx.mode !== "tui" && typeof ctx.ui.input === "function"
 			? await ctx.ui.input(`${opts.pickerTitle} (${targetModel})`, "")
 			: typeof ctx.ui.custom === "function"
-				? await ctx.ui.custom<string | null>((tui, theme, _kb, done) =>
-					new InputPicker(
-						theme,
-						{
-							title: screenTitle(opts.pickerTitle),
-							description: opts.pickerDescription(targetModel),
-							legend: INPUT_LEGEND,
-						},
-						"",
-						{
-							done: (v) => done(v),
-							cancel: () => done(null),
-							requestRender: () => tui.requestRender(),
-						},
-						opts.placeholder,
-						ctx.thinkingLevel,
-					),
+				? await ctx.ui.custom<string | null>(
+					(tui, theme, _kb, done) =>
+						new InputPicker(
+							theme,
+							{
+								title: screenTitle(opts.pickerTitle),
+								description: opts.pickerDescription(targetModel),
+								legend: INPUT_LEGEND,
+							},
+							"",
+							{
+								done: (v) => done(v),
+								cancel: () => done(null),
+								requestRender: () => tui.requestRender(),
+							},
+							opts.placeholder,
+							ctx.thinkingLevel,
+						),
+					{ blocked: { kind: "question", message: opts.pickerTitle } },
 				)
 				: null;
 		if (!entered || !entered.trim()) return null;
@@ -984,7 +1183,7 @@ export async function runAskCommand(
 	});
 	if (!outcome) return;
 
-	pi.sendUserMessage(formatInterviewPrompt(outcome.topic, outcome.result));
+	await deliverInterviewPrompt(pi, ctx, formatInterviewPrompt(outcome.topic, outcome.result), "Ask");
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,7 +1237,11 @@ export default function registerAskUser(pi: ExtensionAPI): void {
 				: undefined;
 
 			emitTerminalBell();
-			const result = await openAskQuestionsDialog(ctx, questions, { delegatedLabel });
+			const result = await openAskQuestionsDialog(ctx, questions, {
+				delegatedLabel,
+				signal,
+				warnLongWait: isRemoteModel(ctx.model),
+			});
 
 			if (!result) {
 				return {
