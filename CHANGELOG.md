@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.20.5] - 2026-12-29
+
 ### Fixed
 - **Hardened `/ask`, `/plan`, and `ask_user_question` dialogs against accidental dismissal and lost submissions.**
   - Guarded `AskUserDialog` cancellation behind double-`Esc` within 1.5s (while keeping `Ctrl+C` immediate) so split Windows ConPTY escape bytes no longer cancel open questions, synced `customInput.focused`, accepted raw `\n` confirm under Kitty keyboard protocol, and made `finish()` idempotent (`lib/features/ask-user.ts`, `test/ask-user.test.ts`).
