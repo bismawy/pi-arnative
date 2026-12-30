@@ -95,8 +95,10 @@ export function suggestCompat(m: CompatModel): Compat {
 
 	if (tokens.some((t) => t.includes("deepseek")) && isOpenAICompatible(api) && !isPiLlamaCpp(m)) {
 		if (api === "openai-completions" && compat.sendSessionAffinityHeaders === undefined) out.sendSessionAffinityHeaders = true;
-		if (compat.requiresReasoningContentOnAssistantMessages !== true) out.requiresReasoningContentOnAssistantMessages = true;
-		if (compat.thinkingFormat !== "deepseek") out.thinkingFormat = "deepseek";
+		// An explicit thinkingFormat (for example "openai" on a gateway that rejects DeepSeek's `thinking` field) is the user's choice and is never overwritten.
+		const usesDeepSeekThinking = compat.thinkingFormat === undefined || compat.thinkingFormat === "deepseek";
+		if (compat.thinkingFormat === undefined) out.thinkingFormat = "deepseek";
+		if (usesDeepSeekThinking && compat.requiresReasoningContentOnAssistantMessages === undefined) out.requiresReasoningContentOnAssistantMessages = true;
 		return out;
 	}
 

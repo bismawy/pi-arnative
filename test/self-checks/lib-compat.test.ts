@@ -10,6 +10,9 @@ test("lib/compat.ts self-check", async () => {
 	assert(suggestCompat({ ...base, reasoning: true }).supportsDeveloperRole === false, "a reasoning model on a relay opts out of the developer role");
 	assert(suggestCompat({ ...base, reasoning: true, compat: { supportsDeveloperRole: true } }).supportsDeveloperRole === undefined, "an explicit value is never overwritten");
 	assert(suggestCompat({ ...base, id: "deepseek-v4" }).thinkingFormat === "deepseek", "a deepseek id gets the deepseek thinking format");
+	assert(suggestCompat({ ...base, id: "deepseek-v4", compat: { thinkingFormat: "openai" } }).thinkingFormat === undefined, "an explicit thinkingFormat on a deepseek id is never overwritten");
+	assert(suggestCompat({ ...base, id: "deepseek-v4", compat: { thinkingFormat: "openai" } }).requiresReasoningContentOnAssistantMessages === undefined, "an explicit non-deepseek thinkingFormat keeps deepseek replay compat off");
+	assert(suggestCompat({ ...base, id: "deepseek-v4", compat: { requiresReasoningContentOnAssistantMessages: false } }).requiresReasoningContentOnAssistantMessages === undefined, "an explicit false replay flag on a deepseek id is never overwritten");
 	assert(suggestCompat({ ...base, api: "anthropic-messages", id: "claude-opus-4-6" }).forceAdaptiveThinking === true, "Opus 4.6 needs adaptive thinking");
 	assert(suggestCompat({ ...base, id: "claude-sonnet-4-5" }).cacheControlFormat === "anthropic", "Claude on a proxy gets anthropic cache control");
 	assert(suggestCompat({ ...base, provider: "llama.cpp", compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: false, supportsUsageInStreaming: false, supportsStrictMode: false, maxTokensField: "max_tokens" } }).sendSessionAffinityHeaders === undefined, "pi's built-in llama.cpp is left alone");
