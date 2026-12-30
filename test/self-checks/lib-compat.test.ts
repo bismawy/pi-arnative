@@ -1,6 +1,6 @@
 import test from "node:test";
 import { assert } from "../helpers/check.ts";
-import { suggestCompat, parseMeta, parseModelMeta, contextWindowAccepted, mergeMeta, buildCatalogIndex, findMetaForId, isEffortProbeable, thinkingPayload, carriesRemap, buildEffortMap, probeEffort } from "../../lib/compat.ts";
+import { suggestCompat, detectRejectedCompatField, parseMeta, parseModelMeta, contextWindowAccepted, mergeMeta, buildCatalogIndex, findMetaForId, isEffortProbeable, thinkingPayload, carriesRemap, buildEffortMap, probeEffort } from "../../lib/compat.ts";
 
 test("lib/compat.ts self-check", async () => {
 	const base = { provider: "r", id: "m", api: "openai-completions", baseUrl: "https://relay.x/v1" };
@@ -61,4 +61,36 @@ test("lib/compat.ts self-check", async () => {
 	const deadFetch = (async () => ({ status: 401, text: async () => "unauthorized" })) as unknown as typeof fetch;
 	assert((await probeEffort({ ...base, reasoning: true }, { baseUrl: base.baseUrl, fetchImpl: deadFetch })).length === 0, "a credential failure answers nothing, so nothing is written");
 
+	// Reactive field-rejection detection across provider 400 formats.
+	assert(
+		detectRejectedCompatField('400: {"message":"The request contains an unsupported or invalid field (HTTP 400, invalid_request)","type":"invalid_request_error","param":"prompt_cache_key"}') === "prompt_cache_key",
+		"JSON param prompt_cache_key rejection is detected",
+	);
+	assert(
+		detectRejectedCompatField("400 Bad Request: Unknown parameter: 'prompt_cache_key'") === "prompt_cache_key",
+		"unstructured unknown prompt_cache_key rejection is detected",
+	);
+	assert(
+		detectRejectedCompatField('400: {"message":"The request contains an unsupported or invalid field (HTTP 400, invalid_request)","type":"invalid_request_error","param":"thinking"}') === "thinking",
+		"JSON param thinking rejection is detected",
+	);
+	assert(
+		detectRejectedCompatField("400: Unrecognized request argument supplied: thinking") === "thinking",
+		"unstructured unrecognized thinking field is detected",
+	);
+	assert(
+		detectRejectedCompatField('400: {"detail":[{"type":"extra_forbidden","loc":["body","thinking"],"msg":"Extra inputs are not permitted"}]}') === "thinking",
+		"Pydantic extra_forbidden thinking field is detected",
+	);
+	assert(
+		detectRejectedCompatField("400: 'thinking' is not supported") === "thinking",
+		"quoted thinking unsupported message is detected",
+	);
+	// Negative cases: value/budget/level errors and non-400 errors must never trigger field opt-outs.
+	assert(detectRejectedCompatField("400 invalid reasoning_effort: medium") === undefined, "an effort value rejection is not a compat field rejection");
+	assert(detectRejectedCompatField('400: {"message":"thinking.budget_tokens must be >= 1024","param":"thinking"}') === undefined, "a thinking budget error is not a field rejection");
+	assert(detectRejectedCompatField('400: {"message":"thinking level xhigh is not supported","param":"thinking"}') === undefined, "a thinking level error is not a field rejection");
+	assert(detectRejectedCompatField("400 bad request: context too long") === undefined, "a context-length 400 is ignored");
+	assert(detectRejectedCompatField("429 rate_limit_exceeded: prompt_cache_key unsupported") === undefined, "a non-400 status is never treated as a field rejection");
+	assert(detectRejectedCompatField("401 unauthorized") === undefined, "an auth failure is ignored");
 });

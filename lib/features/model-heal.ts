@@ -13,8 +13,8 @@ import { bindSetModel, reloadCurrentModel } from "../provider.ts";
 import { modelsPath } from "../provider-store.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type FSWatcher, watch } from "node:fs";
-import { REJECTION_RE } from "../compat.ts";
-import { activeModelHeal, autoCompatInstalled, healEffort, healFlags, healMeta, markRejectedLevel, type HealDeps, type HealResult, type ModelHealChoice, type RtModel } from "../model-heal.ts";
+import { detectRejectedCompatField, REJECTION_RE } from "../compat.ts";
+import { activeModelHeal, autoCompatInstalled, healEffort, healFlags, healMeta, healRejectedField, markRejectedLevel, type HealDeps, type HealResult, type ModelHealChoice, type RtModel } from "../model-heal.ts";
 
 // Nerd Font md-shield-sync (U+F06DE), written as a code point so the source stays ASCII.
 const HEAL_ICON = String.fromCodePoint(0xf06de);
@@ -63,9 +63,12 @@ export function isRejectedParam(message: AssistantMessage | undefined): boolean 
 }
 
 /** A rejection that names the effort itself, so dropping the level is the fix. A plain
- *  400 (context too long, bad tool schema) leaves the map alone and only re-probes. */
+ *  400 (context too long, bad tool schema) or an unsupported request field (e.g. `thinking`
+ *  or `prompt_cache_key`) leaves the effort map alone. */
 export function isEffortRejection(message: AssistantMessage | undefined): boolean {
-	return isRejectedParam(message) && /reasoning.?effort|thinking|effort/i.test(message!.errorMessage ?? "");
+	if (!isRejectedParam(message)) return false;
+	if (detectRejectedCompatField(message!.errorMessage)) return false;
+	return /reasoning.?effort|thinking|effort/i.test(message!.errorMessage ?? "");
 }
 
 /** Whether a pass may run: Off runs nothing, Flags runs only the offline flags pass, Full runs
@@ -187,6 +190,25 @@ export default function registerModelHeal(pi: ExtensionAPI): void {
 
 	pi.on("message_end", (event, ctx) => {
 		const message = (event as { message?: AssistantMessage } | undefined)?.message;
+		if (!message || message.role !== "assistant" || !message.provider || !message.model) return;
+		const rejectedField = detectRejectedCompatField(message.errorMessage);
+		if (rejectedField && enabled("Flags")) {
+			try {
+				const deps = depsFor(ctx);
+				const target = deps.models().find((m) => m.provider.toLowerCase() === message.provider!.toLowerCase() && m.id === message.model);
+				if (target) {
+					const healed = healRejectedField(target, rejectedField);
+					if (healed.changed) {
+						void apply(ctx, `disabled unsupported ${rejectedField}`, healed).catch(() => undefined);
+					}
+				}
+			} catch {
+				// stale ctx
+			}
+			// A rejected request field is not a bad effort level: never drop thinkingLevelMap
+			// or burn an effort probe on it.
+			return;
+		}
 		if (!isRejectedParam(message) || !enabled("Full")) return;
 		try {
 			const deps = depsFor(ctx);

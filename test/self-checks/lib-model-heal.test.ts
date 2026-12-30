@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { suggestCompat } from "../../lib/compat.ts";
 import { saveChoice } from "../../lib/preset-store.ts";
-import { MODEL_HEAL_CHOICES, MODEL_HEAL_KEY, activeModelHeal, setModelHeal, autoCompatInstalled, DEFAULT_THINKING_MAP, healFlags, healMeta, healEffort, markRejectedLevel, type RtModel, type HealDeps, type Obj, type HealState, __test } from "../../lib/model-heal.ts";
+import { MODEL_HEAL_CHOICES, MODEL_HEAL_KEY, activeModelHeal, setModelHeal, autoCompatInstalled, DEFAULT_THINKING_MAP, healFlags, healMeta, healEffort, healRejectedField, markRejectedLevel, type RtModel, type HealDeps, type Obj, type HealState, __test } from "../../lib/model-heal.ts";
 
 const { isObj, none, edit } = __test;
 
@@ -114,6 +114,42 @@ test("lib/model-heal.ts self-check", async () => {
 		assert(runtime.changed && afterRuntime.low === null && afterRuntime.medium === null && afterRuntime.high === "high", "a level rejected at runtime is dropped and the rest stay");
 		assert(!markRejectedLevel(deps, r1Model, "low").changed, "a level already dropped is a no-op");
 		assert(!markRejectedLevel(deps, r1Model, "off").changed, "off is never dropped");
+
+		// Reactive field rejection: per-model opt-outs land in modelOverrides, are idempotent,
+		// do not ping-pong with healFlags, and skip incompatible APIs/formats.
+		const dsModel: RtModel = {
+			provider: "relay",
+			id: "vendor/deepseek-v4",
+			reasoning: true,
+			...relay,
+			compat: { thinkingFormat: "deepseek", requiresReasoningContentOnAssistantMessages: true },
+		};
+		const pckHealed = healRejectedField(dsModel, "prompt_cache_key");
+		assert(pckHealed.changed && overrideCompat("vendor/deepseek-v4").promptCacheKeyMode === "disabled", "prompt_cache_key 400 writes promptCacheKeyMode=disabled to modelOverrides");
+		assert(!healRejectedField({ ...dsModel, compat: { ...dsModel.compat, promptCacheKeyMode: "disabled" } }, "prompt_cache_key").changed, "already-disabled promptCacheKeyMode is a no-op");
+		const thinkingHealed = healRejectedField(dsModel, "thinking");
+		assert(
+			thinkingHealed.changed &&
+				overrideCompat("vendor/deepseek-v4").thinkingFormat === "openai" &&
+				overrideCompat("vendor/deepseek-v4").requiresReasoningContentOnAssistantMessages === false,
+			"thinking 400 switches deepseek format to openai and clears replay flag",
+		);
+		const afterThinkingModel: RtModel = {
+			...dsModel,
+			compat: { ...dsModel.compat, promptCacheKeyMode: "disabled", thinkingFormat: "openai", requiresReasoningContentOnAssistantMessages: false },
+		};
+		assert(!healRejectedField(afterThinkingModel, "thinking").changed, "already-openai thinkingFormat is a no-op");
+		const nextSuggestion = suggestCompat(afterThinkingModel);
+		assert(
+			nextSuggestion.thinkingFormat === undefined &&
+				nextSuggestion.requiresReasoningContentOnAssistantMessages === undefined &&
+				nextSuggestion.promptCacheKeyMode === undefined,
+			"healed compat keys do not ping-pong with suggestCompat",
+		);
+		assert(!healRejectedField({ provider: "relay", id: "claude-opus-5", api: "anthropic-messages", baseUrl: relay.baseUrl }, "thinking").changed, "anthropic-messages is never rewritten on thinking errors");
+		assert(!healRejectedField({ provider: "relay", id: "claude-opus-5", api: "anthropic-messages", baseUrl: relay.baseUrl }, "prompt_cache_key").changed, "anthropic-messages is untouched on prompt_cache_key errors");
+		assert(!healRejectedField({ ...dsModel, compat: { thinkingFormat: "qwen" } }, "thinking").changed, "a format that does not emit a thinking field is left alone");
+
 		assert((await healEffort({ ...deps, fetchImpl: effortFetch }, false, [{ ...r1Model, thinkingLevelMap: afterRuntime as Record<string, string | null> }])).errors.length === 0, "a runtime-dropped map stays probe-owned");
 		assert(existsSync(join(dir, "arnative", "model-heal.json")), "state lives in the arnative folder");
 		// The trigger runs meta and effort at once; neither save may drop the other's stamps.
