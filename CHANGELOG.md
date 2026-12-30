@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.20.6] - 2026-12-30
+
 ### Fixed
 - **Model heal no longer overwrites an explicit `compat.thinkingFormat` on DeepSeek-named models.** A user-set `thinkingFormat` (such as `"openai"` for gateways that reject DeepSeek's `thinking` field) is now kept, and DeepSeek's `requiresReasoningContentOnAssistantMessages` replay flag is only suggested when the effective format is DeepSeek (`lib/compat.ts`, `test/self-checks/lib-compat.test.ts`).
 
