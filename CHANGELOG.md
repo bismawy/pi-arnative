@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Model heal now responds to HTTP 400 unsupported-field rejections (`prompt_cache_key` and `thinking`) on any OpenAI-compatible provider.** When an endpoint rejects `prompt_cache_key`, model heal writes `compat.promptCacheKeyMode: "disabled"` to `modelOverrides`. When an `openai-completions` endpoint rejects the `thinking` field on a non-OpenAI `thinkingFormat` (such as `"deepseek"` or `"zai"`), model heal writes `compat.thinkingFormat: "openai"` and sets `requiresReasoningContentOnAssistantMessages: false` instead of dropping entries from `thinkingLevelMap`. Both run offline in `Flags` and `Full` modes (`lib/compat.ts`, `lib/model-heal.ts`, `lib/features/model-heal.ts`).
+
 ## [0.20.6] - 2026-12-30
 
 ### Fixed

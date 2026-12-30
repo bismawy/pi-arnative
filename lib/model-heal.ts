@@ -22,6 +22,7 @@ import {
 	carriesRemap,
 	contextWindowAccepted,
 	isEffortProbeable,
+	isOpenAICompatible,
 	parseModelMeta,
 	probeEffort,
 	suggestCompat,
@@ -29,6 +30,7 @@ import {
 	type Compat,
 	type CompatModel,
 	type ModelMeta,
+	type RejectedCompatField,
 } from "./compat.ts";
 import { loadChoice, saveChoice, writeJsonAtomicSync } from "./preset-store.ts";
 import { levelToWire, loadModelsConfig, looseJsonParse, modelsPath, readAuthKey, saveModelsConfig, wireToLevel } from "./provider-store.ts";
@@ -612,6 +614,40 @@ export async function healEffort(deps: HealDeps, force: boolean, only?: RtModel[
 	} finally {
 		effortInFlight = false;
 	}
+}
+
+const THINKING_FIELD_FORMATS = new Set(["deepseek", "zai", "ant-ling", "string-thinking"]);
+
+/** A turn the endpoint rejected because of an unsupported request field: persist the
+ *  per-model opt-out in modelOverrides so external catalog syncs rewriting models[] keep it.
+ *  Offline and idempotent — safe for both Flags and Full modes. */
+export function healRejectedField(model: RtModel, field: RejectedCompatField): HealResult {
+	const api = lower(model.api);
+	const compat = model.compat ?? {};
+	if (field === "prompt_cache_key") {
+		if (!isOpenAICompatible(api) || compat.promptCacheKeyMode === "disabled") return none();
+		return edit((fresh) => {
+			const { slot, label } = modelSlot(providerEntry(fresh, model.provider), model.id, true);
+			const written = assignCompat(slot, { promptCacheKeyMode: "disabled" });
+			return written.length ? [`${model.provider} ${label}: compat += promptCacheKeyMode=disabled (rejected by endpoint)`] : [];
+		});
+	}
+
+	if (api !== "openai-completions") return none();
+	const currentFormat = typeof compat.thinkingFormat === "string" ? compat.thinkingFormat : undefined;
+	if (currentFormat !== undefined && !THINKING_FIELD_FORMATS.has(currentFormat)) return none();
+	return edit((fresh) => {
+		const { slot, label } = modelSlot(providerEntry(fresh, model.provider), model.id, true);
+		const storedCompat = isObj(slot.compat) ? slot.compat : {};
+		const patch: Compat = { thinkingFormat: "openai" };
+		// DeepSeek's reasoning_content replay flag belongs to DeepSeek's thinking protocol;
+		// clear it when falling back to standard OpenAI format.
+		if (compat.requiresReasoningContentOnAssistantMessages === true || storedCompat.requiresReasoningContentOnAssistantMessages === true) {
+			patch.requiresReasoningContentOnAssistantMessages = false;
+		}
+		const written = assignCompat(slot, patch);
+		return written.length ? [`${model.provider} ${label}: compat += ${written.join(", ")} (thinking field rejected)`] : [];
+	});
 }
 
 /** A turn the relay rejected for its effort: that one level becomes null in the model's map,

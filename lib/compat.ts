@@ -26,7 +26,7 @@ export interface CompatModel {
 const lower = (v: unknown): string => String(v ?? "").toLowerCase();
 const tokensOf = (m: CompatModel): string[] => [m.id, m.name].map(lower).filter(Boolean);
 
-const isOpenAICompatible = (api: unknown): boolean => {
+export const isOpenAICompatible = (api: unknown): boolean => {
 	const v = lower(api);
 	return v === "openai-completions" || v === "openai-responses";
 };
@@ -287,6 +287,47 @@ const RETRY_PAUSE_MS = 1000;
 // Only a parameter rejection indicts the level. Auth, quota and transport errors say
 // nothing, and marking a level accepted without an answer would be a lie.
 export const REJECTION_RE = /provider.?error|invalid.?request|http 400|400[.:]|reasoning.?effort|thinking|unsupported|not supported|invalid (?:value|option|parameter|enum)|bad request/i;
+
+export type RejectedCompatField = "prompt_cache_key" | "thinking";
+
+const HTTP_400_RE = /\b400\b|invalid_request|bad request/i;
+const NON_400_STATUS_RE = /\b(?:401|402|403|404|408|409|429|5\d\d)\b/;
+const FIELD_REJECTION_RE =
+	/unsupported|unknown|unrecognized|not (?:supported|allowed|permitted|recognized)|extra inputs? are not permitted|invalid (?:field|parameter|argument|property)|unexpected (?:keyword )?argument|additional properties/i;
+const THINKING_VALUE_ERR_RE = /\bthinking\.|budget_tokens|\bthinking\s+(?:level|budget|effort)\b/i;
+
+/** Detect a specific unsupported request field from a provider's HTTP 400 error message.
+ *  Matches only explicit field/parameter rejections, never generic value/budget errors or
+ *  non-400 failures, so reactive healing stays safe across every provider. */
+export function detectRejectedCompatField(errorMessage: string | undefined): RejectedCompatField | undefined {
+	if (!errorMessage) return undefined;
+	const text = errorMessage.trim();
+	if (!text) return undefined;
+	if (NON_400_STATUS_RE.test(text) && !HTTP_400_RE.test(text)) return undefined;
+	if (!FIELD_REJECTION_RE.test(text)) return undefined;
+
+	const paramMatch = text.match(/"param"\s*:\s*"(prompt_cache_key|promptCacheKey|thinking)"/i);
+	if (paramMatch) {
+		const field = paramMatch[1]!.toLowerCase();
+		if (field === "thinking") return THINKING_VALUE_ERR_RE.test(text) ? undefined : "thinking";
+		return "prompt_cache_key";
+	}
+
+	if (/\b(?:prompt_cache_key|promptCacheKey)\b/i.test(text)) return "prompt_cache_key";
+
+	if (
+		!THINKING_VALUE_ERR_RE.test(text) &&
+		(/(?:unknown|unsupported|unrecognized|unexpected|invalid)\s+(?:request\s+)?(?:field|parameter|param|argument|property|key)s?(?:\s+supplied)?(?:\s*[:=]\s*|\s+)["'`]?thinking["'`]?(?:\b|$)/i.test(text) ||
+			/extra\s+inputs?\s+are\s+not\s+permitted[\s\S]{0,120}["'`]?thinking["'`]?/i.test(text) ||
+			/["'`]thinking["'`][\s\S]{0,120}extra\s+inputs?\s+are\s+not\s+permitted/i.test(text) ||
+			/(?:["'`]thinking["'`]|\bthinking\s+(?:field|parameter|param|property))\s+(?:is\s+)?(?:not\s+(?:supported|allowed|permitted|recognized)|unsupported|unknown|unrecognized)/i.test(text) ||
+			/additional\s+properties\s+are\s+not\s+allowed[\s\S]{0,120}["'`]thinking["'`]/i.test(text))
+	) {
+		return "thinking";
+	}
+
+	return undefined;
+}
 
 /** A reasoning model on a relay that expects `reasoning_effort` and does not publish its
  *  own level support — the only case a probe can fix. */
